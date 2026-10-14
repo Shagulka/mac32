@@ -6,6 +6,7 @@
 #include <unistd.h>
 #include <time.h>
 #include <locale.h>
+#include <xlocale.h>
 #include <wchar.h>
 #include <dirent.h>
 #include <pwd.h>
@@ -370,10 +371,8 @@ static double w_difftime(int32_t a, int32_t b) { return difftime(a, b); }
 static int w_finite(double d) { return isfinite(d); }
 // struct lconv (i386): 10 char pointers, then 14 chars
 static g32 lconv_buf;
-static void t_localeconv(uint32_t *args, struct hres *r)
+static g32 lconv_to_guest(const struct lconv *l)
 {
-	(void)args;
-	struct lconv *l = localeconv();
 	if (!lconv_buf) lconv_buf = gcalloc(1, 56);
 	g32 *p = G2H(lconv_buf);
 	char *s[10] = { l->decimal_point, l->thousands_sep, l->grouping, l->int_curr_symbol, l->currency_symbol,
@@ -384,7 +383,18 @@ static void t_localeconv(uint32_t *args, struct hres *r)
 		       l->n_sep_by_space, l->p_sign_posn, l->n_sign_posn, l->int_p_cs_precedes, l->int_n_cs_precedes,
 		       l->int_p_sep_by_space, l->int_n_sep_by_space, l->int_p_sign_posn, l->int_n_sign_posn };
 	memcpy(c, v, 14);
-	RET(lconv_buf);
+	return lconv_buf;
+}
+static void t_localeconv(uint32_t *args, struct hres *r)
+{
+	(void)args;
+	RET(lconv_to_guest(localeconv()));
+}
+// localeconv_l(locale): same guest buffer, filled from the given host locale
+extern locale_t mac32_locale_in(g32 g);		// legacy.m: guest locale handle -> host locale_t
+static void t_localeconv_l(uint32_t *args, struct hres *r)
+{
+	RET(lconv_to_guest(localeconv_l(mac32_locale_in(A(0)))));
 }
 
 // ---- OSAtomic / OSSpinLock (guest pointers are 32-bit, so Ptr ops are 32-bit ops)
@@ -535,6 +545,59 @@ static double w_wcstod(const wchar_t *s, uint32_t endp)
 	if (endp) *(g32 *)G2H(endp) = H2G(e);
 	return v;
 }
+// wchar_t and wint_t are 4 bytes on both sides, so values pass as they are
+static void t_getwc(uint32_t *args, struct hres *r) { RET(getwc(gfile_host(A(0)))); }
+static void t_fputwc(uint32_t *args, struct hres *r) { RET(fputwc((wchar_t)A(0), gfile_host(A(1)))); }
+static void t_ungetwc(uint32_t *args, struct hres *r) { RET(ungetwc((wint_t)A(0), gfile_host(A(1)))); }
+// the host's unsigned long is 64 bits: clamp to the guest's 32, but keep a
+// negated value (the host wraps "-2" to 2^64-2, the guest to 2^32-2)
+static uint32_t w_wcstoul(const wchar_t *s, uint32_t endp, int base)
+{
+	wchar_t *e;
+	unsigned long v = wcstoul(s, &e, base);
+	if (endp) *(g32 *)G2H(endp) = H2G(e);
+	if (v > UINT32_MAX) return v >= ~(unsigned long)UINT32_MAX ? (uint32_t)v : UINT32_MAX;
+	return (uint32_t)v;
+}
+static uint64_t w_wcstoull(const wchar_t *s, uint32_t endp, int base)
+{
+	wchar_t *e;
+	unsigned long long v = wcstoull(s, &e, base);
+	if (endp) *(g32 *)G2H(endp) = H2G(e);
+	return v;
+}
+// long double comes back as an 80-bit x87 value in st(0). The thunk layer
+// hands st(0) over as a double (as strtold does), so the extra 11 bits of
+// mantissa are lost; VLC only parses ordinary decimal numbers with it.
+static void t_wcstold(uint32_t *args, struct hres *r)
+{
+	wchar_t *e;
+	long double v = wcstold(G2H(A(0)), &e);
+	if (A(1)) *(g32 *)G2H(A(1)) = H2G(e);
+	r->st0 = (double)v;
+	r->flags |= F_ST0;
+}
+// the guest struct tm is 44 bytes (copy of tm_from_guest in libc.c, which is static)
+static void tm_from_guest(struct tm *t, g32 src)
+{
+	int32_t *g = G2H(src);
+	memset(t, 0, sizeof *t);
+	t->tm_sec = g[0]; t->tm_min = g[1]; t->tm_hour = g[2]; t->tm_mday = g[3];
+	t->tm_mon = g[4]; t->tm_year = g[5]; t->tm_wday = g[6]; t->tm_yday = g[7];
+	t->tm_isdst = g[8]; t->tm_gmtoff = g[9];
+	if (g[10]) t->tm_zone = G2H((g32)g[10]);	// %Z would print nothing without it
+}
+// strftime_l(buf, max, format, tm, locale)
+static void t_strftime_l(uint32_t *args, struct hres *r)
+{
+	struct tm tm;
+	tm_from_guest(&tm, A(3));
+	RET(strftime_l(G2H(A(0)), A(1), G2H(A(2)), &tm, mac32_locale_in(A(4))));
+}
+// sscanf_l(str, locale, format, ...): the scan engine has no locale, so the
+// locale is dropped; the varargs start at args[3]
+extern int mac32_sscanf(const char *s, const char *fmt, const uint32_t *ap);	// libc2.c
+static void t_sscanf_l(uint32_t *args, struct hres *r) { RET(mac32_sscanf(G2H(A(0)), G2H(A(2)), &args[3])); }
 static float w_strtof(const char *s, uint32_t endp)
 {
 	char *e;
@@ -643,6 +706,9 @@ static struct hfn libc3[] = {
 	G("_uuid_generate", uuid_generate, "v:p"), G("_flock", flock, "i:ii"),
 	G("_copyfile", w_copyfile, "i:pppu"), G("_atol", w_atol, "i:p"), G("_strtok", strtok, "p:pp"),
 	G("_wcstof", w_wcstof, "f:pp"),
+	R("_getwc", t_getwc), R("_fputwc", t_fputwc), R("_ungetwc", t_ungetwc),
+	G("_wcstoul", w_wcstoul, "u:ppi"), G("_wcstoull", w_wcstoull, "l:ppi"), R("_wcstold", t_wcstold),
+	R("_strftime_l$UNIX2003", t_strftime_l), R("_sscanf_l", t_sscanf_l),
 	R("_swprintf", t_swprintf), R("_vswprintf", t_vswprintf), R("_swscanf", t_swscanf),
 	R("_scandir", t_scandir), R("_alphasort", t_alphasort),
 	R("_scandir$INODE64", t_scandir64), R("_alphasort$INODE64", t_alphasort64),
@@ -701,7 +767,7 @@ static struct hfn libc3[] = {
 	R("_LocalToGlobal", t_noop0), R("_GetDeviceList", t_noop0), R("_GetMainDevice", t_noop0), R("_GetNextDevice", t_noop0),
 	R("_clearerr", t_clearerr), R("_tmpfile", t_tmpfile), R("_tmpnam", t_tmpnam), R("_freopen", t_freopen),
 	G("_clock", w_clock, "u:"), G("_difftime", w_difftime, "d:ii"), G("_finite", w_finite, "i:d"),
-	G("_strcoll", strcoll, "i:pp"), R("_localeconv", t_localeconv),
+	G("_strcoll", strcoll, "i:pp"), R("_localeconv", t_localeconv), R("_localeconv_l", t_localeconv_l),
 	// audio units: src/audio.c; pulling samples out of a unit is not bridged
 	R("_AudioUnitRender", t_audio_err),
 	// curl (server browser / news): not available yet
