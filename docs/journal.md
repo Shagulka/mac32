@@ -107,6 +107,8 @@ Steam checks that the player owns app 620.
 What is stubbed or skipped for now (each says so at runtime):
 - sound: Component Manager/AudioUnit/AudioQueue/OpenAL return "no device";
   run with -nosound. Bridging needs 32-bit render callbacks into AudioUnit.
+  (Superseded: Step 5 bridged AudioQueue and Sound Manager, and later steps
+  bridged AudioUnit. Games no longer need -nosound.)
 - libcef (in-game browser): its static initializers are skipped
   (MAC32_SKIP_INIT, default "libcef.dylib") and cef_initialize & co. are
   overridden ("!name" host entries win over guest exports) to report failure.
@@ -202,7 +204,7 @@ chapter 9 save; the level renders with lighting, models, viewmodel (portal
 gun with PotatOS) and subtitles (images/in-game-chapter9.jpg).
 Launch: `mac32 run "Portal 2"` (needs Steam running; log in ~/Library/Logs).
 Not yet checked or not working:
-- sound: not bridged (-nosound).
+- sound: not bridged (-nosound). (Superseded by Step 5.)
 - mouse clicks sent to the window while it was in the background did not
   register (keyboard did); untested with the app in front. Mouse look uses
   CGGetLastMouseDelta / NSEvent deltas - untested.
@@ -300,6 +302,7 @@ background/locked-screen test setup.
   the map 11 minutes without errors. Open: an intermittent
   unrecognized-selector exception on `SDLTranslatorResponder` (the selector
   pointer is junk). The exception preprocessor now prints the throwing stack.
+  (Fixed in Step 11: see the `.cxx_destruct` entry there.)
 - Half-Life 2 (Nov 25 2024 build): Steam and the engine start (SteamClient021
   borrows SteamClient020's names, slots probed from its own wrappers), then
   vguimatsurface crashes: `CFontManager::CreateOrFindWin32Font` stores a NULL
@@ -387,7 +390,7 @@ VLC 1.1.12 and 1.0.5 (videolan.org), Firefox 3.6.28 (mozilla.org), OpenTTD
   on the host, eax:edx on i386), R (CGRect) and A (CGAffineTransform) (memory
   on the host; hidden result pointer = first guest arg, callee pops it).
   host_invoke now also returns xmm1.
-- tools/gen_cg.py reads CoreGraphics headers: 468 functions generated, 169
+- tools/gen_api.py reads CoreGraphics headers: 468 functions generated, 169
   skipped (callbacks, arrays of CGFloat/structs, obsoleted). Hand-written
   thunks win. Self-test checks R:R, g:R, A:gg and P:PA.
 - Firefox: pthread_equal must accept 0 ("no thread", NSPR). Next: the rest of
@@ -490,3 +493,68 @@ VLC 1.1.12 and 1.0.5 (videolan.org), Firefox 3.6.28 (mozilla.org), OpenTTD
 - Counter-Strike 1.6 played on official VAC-secured servers (tested by Boris
   on his own account, 2026-10-12). mac32 changes nothing in VAC; CS 1.6 needs
   no game patch.
+
+## Step 16: Counter-Strike round end, NSApp, small gaps (2026-10-13)
+Built and checked with `mac32 selftest`. No game or app has run with these
+changes yet; each item says what still needs a run.
+- Counter-Strike 1.6 crashed when a round ended, in the scoreboard
+  (`CCSClientScoreBoardDialog::UpdatePlayerInfo`). The last host call before
+  the crash was slot 28 of the SteamFriends object. client.dylib imports the
+  old unversioned `SteamFriends()` accessor and calls slot 28 with a SteamID,
+  then passes the result to `SteamUtils()->GetImageSize`. That is an avatar
+  call. mac32 handed it SteamFriends017, where slot 28 is
+  `ActivateGameOverlay`: 017 puts `GetFriendSteamLevel` and five friend-group
+  calls before `HasFriend`, so every later slot is six places off. The call
+  returned nothing, and the game used that as an image handle. The crash
+  had `this` at `0xc8`.
+- Fix: the accessor now asks libsteam_api for `SteamFriends014` through
+  `SteamInternal_FindOrCreateUserInterface`, the way `SteamGameServer()`
+  asks for 012. A new `legacy_ifaces` entry lays out 014 from 017 by name.
+  The order comes from the thunks of `CAdapterSteamFriends014` in the host
+  steamclient, each of which forwards to one slot of the current object.
+  Slot 28 there is `GetSmallFriendAvatar`. Needs a run: play CS 1.6 through
+  a round end. The same accessor serves Half-Life and the other GoldSrc
+  libraries that import it, so Half-Life needs a run too.
+- NSApp class swap, reworked. The swap used to happen only on
+  `+sharedApplication` and only from plain `NSApplication`. It now happens
+  for any strict subclass of the class NSApp has, and also when an image
+  registers an `NSApplication` subclass that no one sent
+  `+sharedApplication` to (Valve's subclasses in launcher.dylib and the
+  shader API library). It checks that the instance sizes match and runs on
+  the main thread. A program's own `+sharedApplication` replaces a class that
+  image loading only guessed. Needs a run: Portal 2 must still take a single
+  click, and Counter-Strike: Source should still reach its launcher.
+- Logs are line-buffered and `die()` flushes stdout, so a killed run keeps
+  the end of its log.
+- Selftest asserts that `test_bench(1000)` returns 500500. The long benchmark
+  stays unchecked. It measures a call at 66 to 67 ns on this machine, so
+  the README now says about 65 ns.
+- OpenTTD imports MusicPlayer, MusicSequence and MusicTrack calls for its
+  QuickTime music driver. mac32 has no MIDI synth for them, so they now
+  return an error and the creators write NULL. The driver should give up and
+  OpenTTD should run without music. `_KeyTranslate` returns 0, for DOSBox and
+  ScummVM. `TransformProcessType` logs its arguments and result, to find
+  where OpenTTD gets -50. Needs a run: OpenTTD with the default music driver.
+- Firefox stopped at `FSCreateDirectoryUnicode`. It is now written by hand:
+  it returns `paramErr` when the caller asks for catalog info, and zeroes the
+  new FSSpec if one is given. Needs a run to see the next missing call.
+- VLC's libc gaps: `getwc`, `fputwc`, `ungetwc`, `wcstoul`, `wcstoull`,
+  `wcstold`, `localeconv_l`, `sscanf_l` and `strftime_l$UNIX2003`. The time
+  conversion is a copy of the one in libc.c. Needs `mac32 check` and a run.
+- `bin/mac32`: `--log` and `--trace` without a value stop with a message; a
+  relative `--log` path stays valid after the `cd`; `wrap` checks the engine
+  before it makes links; `logs` takes an app path as well as a name; `config
+  set` and `unset` reject bad input; an app with no `CFBundleExecutable` says
+  so; the help text lost its blank first line. `unset env` clears every env
+  line.
+- Makefile: `-MMD -MP`, so a changed header rebuilds the files that include
+  it; the `make install` link is quoted.
+- CI: `.github/workflows/ci.yml` builds mac32 and runs the selftest on pushes
+  to master and on pull requests. It publishes nothing.
+- Docs: the README status text, this journal and the project page were
+  brought in line with the code. `tools/gen_api.py` has its own name in its
+  header (it said `gen_cg.py`).
+- Still open: the black stripes in the Counter-Strike 1.6 menu (no cause
+  found; needs a GL trace); `gen_api.py` mistakes for `NSRect`, `NS_ENUM` and
+  `BOOL`, and a `FSCreateDirectoryUnicode` prototype missing from
+  `tools/carbon_protos.h`.

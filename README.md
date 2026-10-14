@@ -52,7 +52,7 @@ You need the Xcode command line tools.
 ```bash
 git clone https://github.com/Shagulka/mac32.git
 cd mac32
-tools/get-llvm.sh     # LLVM's libunwind and libc++abi sources, about 40 MB
+tools/get-llvm.sh     # LLVM's libunwind and libc++abi sources, about 45 MB
 make
 make install          # optional: links the mac32 command into ~/.local/bin
 ```
@@ -60,6 +60,9 @@ make install          # optional: links the mac32 command into ~/.local/bin
 `make` builds the `mac32` engine, the 32-bit runtime libraries in `guest/`, and
 `Mac32.app`, a bundle so macOS treats each program as a normal app. Check it with
 `mac32 selftest`.
+
+GitHub Actions also builds mac32 and runs the self-test on every push to
+`master` and every pull request (`.github/workflows/ci.yml`).
 
 `make dist VERSION=x.y` packages a release zip in `dist/`. Pushing a tag such as
 `v0.2` makes GitHub Actions build, test and publish release 0.2
@@ -82,14 +85,16 @@ mac32 run "Portal 2"            # a Steam game, by its folder name
 | `mac32 run <app> [args]` | Run an app bundle, a program file, or a Steam game by its folder name. Also `mac32 <app>`. |
 | `mac32 check <app>` | Is it 32-bit? Which of its imports does mac32 not cover yet? |
 | `mac32 scan [folders]` | Find 32-bit apps in Applications, Downloads, Desktop and your Steam library. |
-| `mac32 config <app> set args=... / cwd=... / env=NAME=VALUE` | Settings kept for that app, like `winecfg`. |
+| `mac32 config <app> set args=... / cwd=... / env=NAME=VALUE` | Settings kept for that app, like `winecfg`. `unset env` clears all its env lines. |
 | `mac32 wrap <app>` | Make a launcher in `~/Applications/mac32` with the app's name and icon, for the Dock or Launchpad. |
-| `mac32 logs [app]` | Follow a program's log (`~/Library/Logs/mac32-<name>.log`). |
+| `mac32 logs [app \| path]` | Follow a program's log (`~/Library/Logs/mac32-<name>.log`). Takes an app's name or its path. |
 | `mac32 selftest` | Check mac32 itself. |
 
 For a Steam game, Steam must be running and logged in. Steam checks that you own
 the game; mac32 does not touch that check. `MOD=<folder>` picks the game folder
-when a Source game holds more than one.
+when a Source game holds more than one. Half-Life's GoldSrc games share one
+folder and have no `gameinfo.txt`, so mac32 cannot tell them apart: Counter-Strike
+needs `MOD=cstrike`, and without it `hl_osx` runs Half-Life.
 
 ## How it works
 
@@ -108,7 +113,7 @@ when a Source game holds more than one.
   are covered: libc, pthreads, CoreFoundation, CoreGraphics, Carbon, IOKit,
   OpenGL, OpenAL, AudioQueue, AudioUnit, Sound Manager, zlib and more. Much of
   CoreGraphics, CoreFoundation and Carbon is generated from the SDK headers by
-  `tools/gen_api.py`. A call costs about 55 ns.
+  `tools/gen_api.py`. A call costs about 65 ns.
 - **Objective-C.** The old i386 runtime differs from the 64-bit one. Classes the
   program defines become real 64-bit subclasses whose methods call back into
   32-bit code; messages to system objects go through `NSInvocation` with their
