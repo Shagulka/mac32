@@ -42,7 +42,7 @@ static void *sc_sym(const char *name)
 // Layouts from older Steamworks SDKs, in vtable order, for interfaces whose
 // order changed later (ISteamGameServer 014 moved its deprecated calls and
 // dropped the heartbeat ones). Signatures come from the newest table by name.
-struct legacy { const char *version, *from; const char *names[64]; };
+struct legacy { const char *version, *from; const char *names[72]; };
 static const struct legacy legacy_ifaces[] = {
 	// Steamworks 1.42-1.47 (the last SDKs with the SteamGameServer() accessor)
 	{ "SteamGameServer012", "SteamGameServer014", {
@@ -56,6 +56,32 @@ static const struct legacy legacy_ifaces[] = {
 		"GetServerReputation", "GetPublicIP", "HandleIncomingPacket", "GetNextOutgoingPacket",
 		"EnableHeartbeats", "SetHeartbeatInterval", "ForceHeartbeat", "AssociateWithClan",
 		"ComputeNewPlayerCompatibility", NULL } },
+	// Half-Life/Counter-Strike 1.6 (client.dylib, hw.dylib, engine.dylib, serverbrowser_osx.dylib)
+	// import the SteamFriends() accessor. Their SDK is older than 017, which put
+	// GetFriendSteamLevel and five FriendsGroup calls before HasFriend, and
+	// 014 already had GetPlayerNickname. Measured from steamclient's own
+	// CAdapterSteamFriends014 thunks (each forwards to one slot of the current
+	// object, so its order is the order of 017 minus those six calls). The
+	// game calls slot 28 with a SteamID, followed by SteamUtils()->GetImageSize:
+	// GetSmallFriendAvatar here. 013 would put GetMediumFriendAvatar there.
+	{ "SteamFriends014", "SteamFriends017", {
+		"GetPersonaName", "SetPersonaName", "GetPersonaState", "GetFriendCount", "GetFriendByIndex",
+		"GetFriendRelationship", "GetFriendPersonaState", "GetFriendPersonaName", "GetFriendGamePlayed",
+		"GetFriendPersonaNameHistory", "GetPlayerNickname", "HasFriend", "GetClanCount", "GetClanByIndex",
+		"GetClanName", "GetClanTag", "GetClanActivityCounts", "DownloadClanActivityCounts",
+		"GetFriendCountFromSource", "GetFriendFromSourceByIndex", "IsUserInSource", "SetInGameVoiceSpeaking",
+		"ActivateGameOverlay", "ActivateGameOverlayToUser", "ActivateGameOverlayToWebPage",
+		"ActivateGameOverlayToStore", "SetPlayedWith", "ActivateGameOverlayInviteDialog",
+		"GetSmallFriendAvatar", "GetMediumFriendAvatar", "GetLargeFriendAvatar", "RequestUserInformation",
+		"RequestClanOfficerList", "GetClanOwner", "GetClanOfficerCount", "GetClanOfficerByIndex",
+		"GetUserRestrictions", "SetRichPresence", "ClearRichPresence", "GetFriendRichPresence",
+		"GetFriendRichPresenceKeyCount", "GetFriendRichPresenceKeyByIndex", "RequestFriendRichPresence",
+		"InviteUserToGame", "GetCoplayFriendCount", "GetCoplayFriend", "GetFriendCoplayTime",
+		"GetFriendCoplayGame", "JoinClanChatRoom", "LeaveClanChatRoom", "GetClanChatMemberCount",
+		"GetChatMemberByIndex", "SendClanChatMessage", "GetClanChatMessage", "IsClanChatAdmin",
+		"IsClanChatWindowOpenInSteam", "OpenClanChatWindowInSteam", "CloseClanChatWindowInSteam",
+		"SetListenForFriendsMessages", "ReplyToFriendMessage", "GetFriendMessage", "GetFollowerCount",
+		"IsFollowing", "EnumerateFollowingList", NULL } },
 	// Steamworks 1.39-1.41 (Counter-Strike: Source's client.dylib)
 	{ "SteamClient017", "SteamClient020", {
 		"CreateSteamPipe", "BReleaseSteamPipe", "ConnectToGlobalUser", "CreateLocalUser", "ReleaseUser",
@@ -548,7 +574,6 @@ static g32 call_guest(const char *const *names, int nargs, const uint32_t *args)
 	(void)args; static const char *const n[] = { __VA_ARGS__, NULL }; RET(call_guest(n, 0, NULL)); }
 ACCESSOR(t_SteamApps, "_SteamAPI_SteamApps_v008")
 ACCESSOR(t_SteamUser, "_SteamAPI_SteamUser_v023", "_SteamAPI_SteamUser_v022", "_SteamAPI_SteamUser_v021", "_SteamAPI_SteamUser_v020")
-ACCESSOR(t_SteamFriends, "_SteamAPI_SteamFriends_v017")
 ACCESSOR(t_SteamHTTP, "_SteamAPI_SteamHTTP_v003")
 ACCESSOR(t_SteamUtils, "_SteamAPI_SteamUtils_v010")
 // the rest of the old accessors, on this libsteam_api's versioned ones
@@ -573,6 +598,22 @@ ACCESSOR(t_SteamGameServerHTTP, "_SteamAPI_SteamGameServerHTTP_v003")
 ACCESSOR(t_SteamGameServerUGC, "_SteamAPI_SteamGameServerUGC_v016")
 ACCESSOR(t_SteamGameServerInventory, "_SteamAPI_SteamGameServerInventory_v003")
 ACCESSOR(t_SteamUserStats, "_SteamAPI_SteamUserStats_v013", "_SteamAPI_SteamUserStats_v012", "_SteamAPI_SteamUserStats_v011")
+// ISteamFriends 017 has six calls before HasFriend that 014 lacks (steam level,
+// five friend groups), so Half-Life's SteamFriends() callers (avatars at slot
+// 28) get the 014 layout, not 017's
+static void t_SteamFriends(uint32_t *args, struct hres *r)
+{
+	(void)args;
+	static g32 user, find, ver;
+	if (!find) {
+		user = macho_find_any("_SteamAPI_GetHSteamUser");
+		find = macho_find_any("_SteamInternal_FindOrCreateUserInterface");
+		ver = gstrdup("SteamFriends014");
+		if (!user || !find) die("this libsteam_api cannot make a SteamFriends014 interface");
+	}
+	uint32_t h = (uint32_t)gcall(user, 0);
+	RET(h ? (uint32_t)gcall(find, 2, h, ver) : 0);	// libsteam_api keeps one per user
+}
 // ISteamGameServer changed order in 013/014, so a game that imports the
 // old SteamGameServer() accessor gets the version its SDK had: 012
 static void t_SteamGameServer(uint32_t *args, struct hres *r)
