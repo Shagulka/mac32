@@ -485,6 +485,18 @@ static OSStatus w_MusicDeviceMIDIEvent(AudioUnit u, uint32_t st, uint32_t d1, ui
 static OSStatus w_MusicDeviceSysEx(AudioUnit u, const UInt8 *p, uint32_t n) { return MusicDeviceSysEx(u, p, n); }
 #pragma clang diagnostic pop
 
+// MusicPlayer / MusicSequence (OpenTTD's cocoa_m, mostly): there is no MIDI
+// synth bridge yet, so every call fails. The creators write NULL first so a
+// program that ignores the status still holds a null handle. OpenTTD 1.1.5
+// treats a failed NewMusicPlayer in Start() as "driver not usable" and a
+// failed NewMusicSequence in PlaySong() as "skip this song"; both are safe.
+static void t_MusicNew(uint32_t *args, struct hres *r)
+{
+	if (A(0)) *(g32 *)G2H(A(0)) = 0;
+	RET(-4);	// kAudio_UnimplementedError
+}
+static void t_MusicFail(uint32_t *args, struct hres *r) { (void)args; RET(-4); }
+
 static struct hfn au[] = {
 	R("_AudioQueueNewOutput", t_AudioQueueNewOutput),
 	R("_AudioConverterNew", t_AudioConverterNew), G("_AudioConverterDispose", w_AudioConverterDispose, "i:o"),
@@ -535,6 +547,13 @@ static struct hfn au[] = {
 	R("_AudioDeviceSetProperty", t_AudioDeviceSetProperty),
 	R("_AudioObjectGetPropertyData", t_AudioObjectGetPropertyData),
 	R("_AudioObjectAddPropertyListener", t_ok), R("_AudioObjectRemovePropertyListener", t_ok),
+	R("_NewMusicSequence", t_MusicNew), R("_NewMusicPlayer", t_MusicNew),
+	R("_DisposeMusicPlayer", t_MusicFail), R("_DisposeMusicSequence", t_MusicFail),
+	R("_MusicPlayerGetTime", t_MusicFail), R("_MusicPlayerPreroll", t_MusicFail),
+	R("_MusicPlayerSetSequence", t_MusicFail), R("_MusicPlayerStart", t_MusicFail),
+	R("_MusicPlayerStop", t_MusicFail), R("_MusicSequenceGetAUGraph", t_MusicFail),
+	R("_MusicSequenceGetIndTrack", t_MusicFail), R("_MusicSequenceGetTrackCount", t_MusicFail),
+	R("_MusicSequenceLoadSMFWithFlags", t_MusicFail), R("_MusicTrackGetProperty", t_MusicFail),
 };
 
 void thunks_audio_init(void) { REGISTER(au); }
