@@ -37,12 +37,17 @@ static int w_CPSSetFrontProcess(void *psn)
 }
 static int w_TransformProcessType(const ProcessSerialNumber *p, uint32_t t)
 {
+	LOG("TransformProcessType: psn {%u, %u} type %u\n", p ? p->highLongOfPSN : 0, p ? p->lowLongOfPSN : 0, t);
 	// only the current process: become a foreground app through AppKit (objc.m)
 	if (t == kProcessTransformToForegroundApplication && p && !p->highLongOfPSN && p->lowLongOfPSN == kCurrentProcess) {
 		mac32_become_foreground();
 		return 0;
 	}
-	return TransformProcessType(p, t);
+	// anything else goes to the host; it answers paramErr (-50) for a PSN it
+	// does not know, so log that to tell this path from the one above
+	int rc = TransformProcessType(p, t);
+	LOG("TransformProcessType: host -> %d\n", rc);
+	return rc;
 }
 static int w_SetSystemUIMode(uint32_t m, uint32_t o) { return SetSystemUIMode(m, o); }
 // The launcher's mouseDown:/mouseUp: read the buttons here instead of from
