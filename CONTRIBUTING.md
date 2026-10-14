@@ -10,7 +10,7 @@ Open an issue with:
 - the program's name, version, and where you got it (please only official
   downloads, and only programs and games you own);
 - `mac32 check --all <app>`;
-- the end of its log (`mac32 logs <app>`, or run it with `mac32 run -v`).
+- the end of its log (`mac32 logs <app or path>`, or run it with `mac32 run -v`).
 
 When a program calls a function mac32 does not have, it stops with
 `unimplemented function _Name` and a stack trace into the program. That name is
@@ -56,6 +56,9 @@ G("_AudioUnitSetParameter", w_AudioUnitSetParameter, "i:ouuufu"),
 | `N` | CFRange | CFRange |
 | `r` `O` `W` | CGRect pointer, object out-pointer, pointer to a `long` count | |
 | `S` | | C string, copied into the program's memory |
+| `Q` | `char **` out-pointer: the host writes its own string pointer, which is copied into the program's memory (up to 4 per call) | |
+| `F` | callback: not bridged, the host gets `NULL` (the call is logged if the program passed one) | |
+| `h` | | raw host pointer, left for a hand-written wrapper to convert |
 
 Pass a pointer as `p` only when the data it points to has the same layout in
 i386 and x86_64. A `long`, `size_t` or pointer inside a struct changes size, so
