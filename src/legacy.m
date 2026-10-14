@@ -7,6 +7,7 @@
 #import <objc/runtime.h>
 #include <zlib.h>
 #include <pthread.h>
+#include <limits.h>
 #include <langinfo.h>
 #include <mach-o/arch.h>
 #include <xlocale.h>
@@ -189,16 +190,221 @@ static CFURLRef w_CFURLCreateFromFileSystemRepresentation(void *a, const uint8_t
 static int w_CFURLGetFSRef(CFURLRef u, FSRef *ref) { return CFURLGetFSRef(u, ref); }
 static int w_FSRefMakePath(const FSRef *ref, uint8_t *p, uint32_t max) { return FSRefMakePath(ref, p, max); }
 static int w_FSCompareFSRefs(const FSRef *a, const FSRef *b) { return FSCompareFSRefs(a, b); }
+// ---- FSSpec stand-in ----------------------------------------------------------------------
+// 64-bit macOS has no FSSpec, but old programs still hand one from
+// FSGetCatalogInfo to QuickTime (OpenMovieFile) or back to FSpMakeFSRef. mac32
+// fills the guest's FSSpec with a token that names a path on the host:
+//   i386 FSSpec (pack 2, 70 bytes): vRefNum SInt16 @0, parID SInt32 @2, name Str63 @6 (64 bytes)
+// vRefNum is a fixed token so a spec mac32 did not make is spotted; real volume
+// refs are small negative numbers, which this is not. parID is the 1-based index
+// of the item's parent directory in a table of host paths; name is the item's
+// last path component as a MacRoman Pascal string. Neither means anything to
+// the guest, which only passes the spec on.
+enum { FSSPEC_TOKEN = -32000, FSSPEC_DIRS = 4096, FSSPEC_SIZE = 70 };
+static char *fsspec_dir[FSSPEC_DIRS];
+static int fsspec_ndir;
+static pthread_mutex_t fsspec_lk = PTHREAD_MUTEX_INITIALIZER;
+
+// The 1-based table index of directory dir (a path), added if new; 0 if full.
+static int fsspec_dir_index(const char *dir)
+{
+	int idx = 0;
+	pthread_mutex_lock(&fsspec_lk);
+	for (int i = 0; i < fsspec_ndir && !idx; i++)
+		if (!strcmp(fsspec_dir[i], dir)) idx = i + 1;
+	if (!idx && fsspec_ndir < FSSPEC_DIRS) {
+		char *c = strdup(dir);
+		if (c) idx = (fsspec_dir[fsspec_ndir++] = c, fsspec_ndir);
+	}
+	pthread_mutex_unlock(&fsspec_lk);
+	return idx;
+}
+
+// Fill the guest's FSSpec for the file at path. Names that do not fit a Str63
+// in MacRoman cannot be stored: bdNamErr, and the guest gets a zeroed spec.
+static int fsspec_make(const char *path, void *spec)
+{
+	uint8_t out[FSSPEC_SIZE] = {0};
+	memcpy(spec, out, FSSPEC_SIZE);
+	const char *slash = strrchr(path, '/');
+	if (!slash) return paramErr;
+	const char *last = slash + 1;
+	char dir[PATH_MAX];
+	size_t dl = slash == path ? 1 : (size_t)(slash - path);	// the parent of "/x" is "/"
+	if (dl >= sizeof dir) return bdNamErr;
+	memcpy(dir, path, dl);
+	dir[dl] = 0;
+	int rc = bdNamErr;
+	CFStringRef s0 = CFStringCreateWithBytes(NULL, (const UInt8 *)last, strlen(last), kCFStringEncodingUTF8, false);
+	if (s0) {
+		CFMutableStringRef s = CFStringCreateMutableCopy(NULL, 0, s0);
+		if (s) {
+			CFStringNormalize(s, kCFStringNormalizationFormC);	// MacRoman has precomposed letters only
+			CFIndex n = CFStringGetLength(s), used = 0;
+			if (CFStringGetBytes(s, CFRangeMake(0, n), kCFStringEncodingMacRoman, 0, false, out + 7, 63, &used) == n
+			    && used <= 63) {
+				int idx = fsspec_dir_index(dir);
+				if (!idx) rc = memFullErr;
+				else {
+					int16_t v = FSSPEC_TOKEN;
+					int32_t par = idx;
+					memcpy(out, &v, 2);
+					memcpy(out + 2, &par, 4);	// unaligned in the guest struct
+					out[6] = (uint8_t)used;
+					memcpy(spec, out, FSSPEC_SIZE);
+					rc = noErr;
+				}
+			}
+			CFRelease(s);
+		}
+		CFRelease(s0);
+	}
+	return rc;
+}
+
+// The POSIX path an FSSpec that mac32 filled names. spec is a host pointer to
+// the guest's struct. fnfErr: not one of ours (or zeroed); paramErr: buf is
+// too small. Used by FSpMakeFSRef here and by QuickTime's OpenMovieFile.
+int mac32_fsspec_path(const void *spec, char *buf, size_t len);
+int mac32_fsspec_path(const void *spec, char *buf, size_t len)
+{
+	if (!spec || !buf || !len) return paramErr;
+	int16_t v;
+	int32_t par;
+	uint8_t pas[64];
+	memcpy(&v, spec, 2);
+	memcpy(&par, (const uint8_t *)spec + 2, 4);
+	memcpy(pas, (const uint8_t *)spec + 6, 64);
+	if (v != FSSPEC_TOKEN || par < 1 || pas[0] > 63 || memchr(pas + 1, '/', pas[0]) || memchr(pas + 1, 0, pas[0]))
+		return fnfErr;
+	char dir[PATH_MAX];
+	pthread_mutex_lock(&fsspec_lk);
+	int ok = par <= fsspec_ndir;
+	if (ok) strlcpy(dir, fsspec_dir[par - 1], sizeof dir);
+	pthread_mutex_unlock(&fsspec_lk);
+	if (!ok) return fnfErr;
+	char name[256] = "";
+	if (pas[0]) {
+		CFStringRef s = CFStringCreateWithBytes(NULL, pas + 1, pas[0], kCFStringEncodingMacRoman, false);
+		if (!s) return fnfErr;
+		Boolean got = CFStringGetFileSystemRepresentation(s, name, sizeof name);
+		CFRelease(s);
+		if (!got) return fnfErr;
+	}
+	size_t dl = strlen(dir);
+	int n = name[0] ? snprintf(buf, len, "%s%s%s", dir, dl > 1 ? "/" : "", name) : snprintf(buf, len, "%s", dir);
+	return n < 0 || (size_t)n >= len ? paramErr : noErr;
+}
+
+static int w_FSpMakeFSRef(const void *spec, FSRef *ref)
+{
+	char path[PATH_MAX];
+	int rc = mac32_fsspec_path(spec, path, sizeof path);
+	if (rc) return rc;
+	return (int16_t)FSPathMakeRef((const UInt8 *)path, ref, NULL);
+}
+
+// OpenTTD sets the Finder type 'Midi' on the user's music files so it can
+// recognise them later. mac32 does not change the user's files, and it finds
+// MIDI by content, so this does nothing and succeeds.
+static int w_FSSetCatalogInfo(const FSRef *ref, uint32_t which, const void *info) { return noErr; }
+
+// FSCatalogInfo, pack 2 on both. Offsets 0-55 match; the permissions field is
+// UInt32[4] (16 bytes) on i386 but FSPermissionInfo (20 bytes, fileSec is 8
+// bytes) on x86_64, so every field after it sits 4 bytes lower on i386:
+//   i386            offset size     x86_64 offset
+//   nodeFlags            0    2        0
+//   volume               2    2        2
+//   parentDirID          4    4        4
+//   nodeID               8    4        8
+//   sharingFlags        12    1       12
+//   userPrivileges      13    1       13
+//   reserved1/2         14    2       14
+//   createDate          16    8       16   (UTCDateTime: UInt16, UInt32, UInt16)
+//   contentModDate      24    8       24
+//   attributeModDate    32    8       32
+//   accessDate          40    8       40
+//   backupDate          48    8       48
+//   permissions         56   16       56   userID @0, groupID @4, reserved1 @8, userAccess @9, mode @10, fileSec @12
+//   finderInfo          72   16       76
+//   extFinderInfo       88   16       92
+//   dataLogicalSize    104    8      108   (dataPhysicalSize @112, rsrcLogicalSize @120, rsrcPhysicalSize @128)
+//   valence            136    4      140
+//   textEncodingHint   140    4      144
+//   size               144           148
+// fileSec is a 4-byte pointer on i386: the guest word is always zero here.
+_Static_assert(sizeof(FSCatalogInfo) == 148, "x86_64 FSCatalogInfo layout");
+_Static_assert(offsetof(FSCatalogInfo, finderInfo) == 76 && offsetof(FSCatalogInfo, textEncodingHint) == 144,
+	       "x86_64 FSCatalogInfo layout");
+static const struct { uint32_t bit; uint16_t off, size, host; } catmap[] = {
+#define CM(bit, off, size, f) { bit, off, size, offsetof(FSCatalogInfo, f) }
+	CM(kFSCatInfoNodeFlags, 0, 2, nodeFlags),
+	CM(kFSCatInfoVolume, 2, 2, volume),
+	CM(kFSCatInfoParentDirID, 4, 4, parentDirID),
+	CM(kFSCatInfoNodeID, 8, 4, nodeID),
+	CM(kFSCatInfoSharingFlags, 12, 1, sharingFlags),
+	CM(kFSCatInfoUserPrivs, 13, 1, userPrivileges),
+	CM(kFSCatInfoCreateDate, 16, 8, createDate),
+	CM(kFSCatInfoContentMod, 24, 8, contentModDate),
+	CM(kFSCatInfoAttrMod, 32, 8, attributeModDate),
+	CM(kFSCatInfoAccessDate, 40, 8, accessDate),
+	CM(kFSCatInfoBackupDate, 48, 8, backupDate),
+	CM(kFSCatInfoPermissions, 56, 12, permissions),		// the 4th word is fileSec: not copied
+	CM(kFSCatInfoUserAccess, 65, 1, permissions.userAccess),
+	CM(kFSCatInfoFinderInfo, 72, 16, finderInfo),
+	CM(kFSCatInfoFinderXInfo, 88, 16, extFinderInfo),
+	CM(kFSCatInfoDataSizes, 104, 16, dataLogicalSize),	// logical then physical
+	CM(kFSCatInfoRsrcSizes, 120, 16, rsrcLogicalSize),
+	CM(kFSCatInfoValence, 136, 4, valence),
+	CM(kFSCatInfoTextEncoding, 140, 4, textEncodingHint),
+#undef CM
+};
+
+// (ref, whichInfo, FSCatalogInfo *, HFSUniStr255 *outName, FSSpec *, FSRef *parent)
+// The catalog info is converted field by field; the name and parent FSRef
+// (80 opaque bytes) have the same layout on both sides. The host cannot make
+// an FSSpec, so mac32 makes the stand-in from the item's path.
+static int w_FSGetCatalogInfo(const FSRef *ref, uint32_t which, void *info, void *outName, void *spec, FSRef *parent)
+{
+	FSCatalogInfo ci;
+	memset(&ci, 0, sizeof ci);
+	int rc = (int16_t)FSGetCatalogInfo(ref, info ? which : 0, info ? &ci : NULL, outName, NULL, parent);
+	if (rc) return rc;
+	if (info) {
+		for (size_t i = 0; i < sizeof catmap / sizeof catmap[0]; i++)
+			if (which & catmap[i].bit)
+				memcpy((uint8_t *)info + catmap[i].off, (const uint8_t *)&ci + catmap[i].host, catmap[i].size);
+		if (which & (kFSCatInfoPermissions | kFSCatInfoUserAccess | kFSCatInfoFSFileSecurityRef)) {
+			memset((uint8_t *)info + 68, 0, 4);
+			if (which & kFSCatInfoFSFileSecurityRef) {
+				FSFileSecurityRef sec = ci.permissions.fileSec;	// a copy the caller must release
+				if (sec) CFRelease(sec);
+			}
+		}
+	}
+	if (spec) {
+		char path[PATH_MAX];
+		rc = (int16_t)FSRefMakePath(ref, (UInt8 *)path, sizeof path);
+		if (!rc) rc = fsspec_make(path, spec);
+	}
+	return rc;
+}
+
 // FSCatalogInfo differs between i386 and x86_64 (alignment, 64-bit sizes), so
 // only the call without catalog info can pass through. Firefox asks for none.
-// The guest's FSSpec (70 bytes) is not filled in: zero it, as for an unknown file.
 static int w_FSCreateDirectoryUnicode(const FSRef *parent, uint32_t n, const UniChar *name, uint32_t which,
 				      const void *info, FSRef *newRef, void *newSpec, uint32_t *newDirID)
 {
 	if (which && info) return paramErr;
-	int rc = FSCreateDirectoryUnicode(parent, n, name, which, NULL, newRef, NULL, newDirID);
-	if (newSpec) memset(newSpec, 0, 70);
-	return (int16_t)rc;
+	FSRef tmp;
+	FSRef *made = newRef ? newRef : &tmp;
+	int rc = (int16_t)FSCreateDirectoryUnicode(parent, n, name, which, NULL, made, NULL, newDirID);
+	if (rc || !newSpec) return rc;
+	// The directory exists whether or not its name fits a spec: an unfilled spec is zeroed
+	char path[PATH_MAX];
+	if (FSRefMakePath(made, (UInt8 *)path, sizeof path) || fsspec_make(path, newSpec))
+		memset(newSpec, 0, FSSPEC_SIZE);
+	return rc;
 }
 
 // ---- CoreGraphics images ----------------------------------------------------------------
@@ -790,6 +996,8 @@ static struct hfn legacy_fns[] = {
 	G("_CFURLGetFSRef", w_CFURLGetFSRef, "b:op"), G("_FSRefMakePath", w_FSRefMakePath, "i:ppu"),
 	G("_FSCompareFSRefs", w_FSCompareFSRefs, "i:pp"),
 	G("_FSCreateDirectoryUnicode", w_FSCreateDirectoryUnicode, "i:pupupppp"),
+	G("_FSGetCatalogInfo", w_FSGetCatalogInfo, "i:pupppp"), G("_FSSetCatalogInfo", w_FSSetCatalogInfo, "i:pup"),
+	G("_FSpMakeFSRef", w_FSpMakeFSRef, "i:pp"),
 	G("_CGBitmapContextCreateImage", w_CGBitmapContextCreateImage, "o:o"), G("_CGImageRelease", w_CGImageRelease, "v:o"),
 	G("_CGContextSetInterpolationQuality", w_CGContextSetInterpolationQuality, "v:oi"),
 	R("_CGDataProviderCreateWithData", t_CGDataProviderCreateWithData),
