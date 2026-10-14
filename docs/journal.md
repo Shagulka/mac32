@@ -530,9 +530,10 @@ changes yet; each item says what still needs a run.
   stays unchecked. It measures a call at 66 to 67 ns on this machine, so
   the README now says about 65 ns.
 - OpenTTD imports MusicPlayer, MusicSequence and MusicTrack calls for its
-  QuickTime music driver. mac32 has no MIDI synth for them, so they now
-  return an error and the creators write NULL. The driver should give up and
-  OpenTTD should run without music. `_KeyTranslate` returns 0, for DOSBox and
+  `cocoa_m` music driver (AudioToolbox, not QuickTime). mac32 had no MIDI
+  synth for them, so they returned an error and the creators wrote NULL. The
+  driver should give up and OpenTTD should run without music. Step 17 replaces
+  these stubs with real calls. `_KeyTranslate` returns 0, for DOSBox and
   ScummVM. `TransformProcessType` logs its arguments and result, to find
   where OpenTTD gets -50. Needs a run: OpenTTD with the default music driver.
 - Firefox stopped at `FSCreateDirectoryUnicode`. It is now written by hand:
@@ -558,3 +559,69 @@ changes yet; each item says what still needs a run.
   found; needs a GL trace); `gen_api.py` mistakes for `NSRect`, `NS_ENUM` and
   `BOOL`, and a `FSCreateDirectoryUnicode` prototype missing from
   `tools/carbon_protos.h`.
+
+## Step 17: QuickTime music and file records (2026-10-14)
+Built and checked with `make` and `mac32 selftest`. No app has run with these
+changes yet. The one run so far is a host-side test program that played a
+one-second MIDI file through the new movie code. Each item says what still
+needs a run.
+- Why: 64-bit macOS has no QuickTime. Old programs still call it, and a call
+  mac32 does not have stops the program. OpenTTD 1.1.5 has two music
+  drivers. `cocoa_m` uses the AudioToolbox `MusicPlayer`, which macOS still
+  has. `qtmidi` uses the QuickTime Movie Toolbox, which it does not. ScummVM
+  calls QuickTime's image codecs for some video, and SDL_mixer calls the Tune
+  and Note Allocator for MIDI (Tux Paint uses it; the build has no `.mid`
+  files, so the calls are not reached). Valve's `video_quicktime.dylib` plays
+  `valve.mov` through QuickTime.
+- `cocoa_m` (`src/audio.c`): `NewMusicPlayer`, `NewMusicSequence`, the
+  player and sequence calls, `MusicSequenceGetAUGraph`, `GetIndTrack`,
+  `GetTrackCount`, `MusicTrackGetProperty` and `AUGraphGetNodeCount` and
+  `GetIndNode` now call the host. `MusicSequenceLoadSMFWithFlags` takes an
+  `FSRef`, turns it into a path and loads the file. `MusicTrackGetProperty`
+  converts the loop record between its 12-byte i386 form and its 16-byte
+  x86_64 form. The graph handle is the one the existing `AUGraph` entries
+  already take. Needs a run: OpenTTD with `-m cocoa`.
+- `qtmidi` (`src/quicktime.m`, new): a small Movie Toolbox for MIDI.
+  `OpenMovieFile` and `NewMovieFromFile` read the file and accept it only if
+  it starts with `MThd`, since OpenTTD's songs end in `.gm`. Any other file
+  gets `noMovieFound`, so a program that tries QuickTime for video or sound
+  takes its own path. A movie is a host `MusicSequence` and `MusicPlayer`.
+  The `Movie` the program holds is a token, not a pointer, and a disposed
+  token is not found again. The time scale is 600 per second. `IsMovieDone`
+  compares the player's time with the length of the longest track, and
+  `GetMovieTime` returns exactly the duration once the song is done. Volume
+  (`SetMovieVolume`, 8.8 fixed point) goes to the output unit of the
+  sequence's graph and is applied again after each preroll, since the units
+  exist only once the graph is open. `Gestalt('qtim')` returns 0x07608000.
+  Needs a run: OpenTTD with `-m qt` and a song that exists.
+- Calls that fail cleanly: image decompression and compression for ScummVM
+  (`FindCodec`, `DecompressSequenceBeginS` and the rest), the Tune and Note
+  Allocator for SDL_mixer, and the movie recording, GWorld and data-reference
+  names that `video_quicktime.dylib` imports. They return an error and clear
+  the out-pointers they know. Real video is not built. Needs a run: ScummVM
+  and Tux Paint still start; Half-Life 2 and Portal with their intro.
+- File records (`src/legacy.m`): `qtmidi` finds a song with
+  `FSPathMakeRef`, `FSGetCatalogInfo` and `OpenMovieFile`, which wants an
+  `FSSpec`. A 64-bit `FSGetCatalogInfo` does not fill one, so mac32 keeps a
+  table of directories and writes the 70-byte i386 `FSSpec` itself: `vRefNum`
+  is a fixed token, `parID` an index into the table, the name a Pascal string
+  in MacRoman (an error over 63 bytes). `mac32_fsspec_path` turns a spec back
+  into a path for `quicktime.m`; a zeroed or unknown spec gives an error.
+- `FSGetCatalogInfo` converts `FSCatalogInfo` between the i386 and x86_64
+  layouts. Both pack to 2 bytes and the first 56 bytes match. The i386
+  permissions field is four `UInt32`; the 64-bit one is 20 bytes. So
+  `finderInfo` sits at 72 on i386 and at 76 on x86_64, and the fields after it
+  move by 4. The fourth permissions word is zeroed.
+- `FSSetCatalogInfo` returns `noErr` and writes nothing. `qtmidi` calls it to
+  set a file type, and it treats an error as a failed song. mac32 does not
+  rewrite the user's files for that. `FSpMakeFSRef` looks the spec up in the
+  table and calls `FSPathMakeRef`. `FSCreateDirectoryUnicode` now fills the
+  new `FSSpec` from the table. Needs a run: Firefox past
+  `FSCreateDirectoryUnicode`; ScummVM, which calls `FSGetCatalogInfo`.
+- Checked: `make` builds and `mac32 selftest` passes. A host-side test
+  program played a one-second MIDI file through the movie code. That covers
+  the host calls only; no 32-bit program has called them yet.
+- Still open: all of the runs above; the `qtmidi` driver depends on OpenTTD
+  having music files, and the build has only `no_music.obm`, so a test needs a
+  small MIDI file and a music set under a scratch home. Real QuickTime video
+  (`valve.mov`, ScummVM's codecs) is not built.

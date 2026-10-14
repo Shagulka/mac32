@@ -111,7 +111,7 @@ needs `MOD=cstrike`, and without it `hl_osx` runs Half-Life.
   (`long` and pointers are 4 bytes, `CGFloat` is a float, structs differ), calls
   the real 64-bit function and converts the result back. Over 3,300 functions
   are covered: libc, pthreads, CoreFoundation, CoreGraphics, Carbon, IOKit,
-  OpenGL, OpenAL, AudioQueue, AudioUnit, Sound Manager, zlib and more. Much of
+  OpenGL, OpenAL, AudioQueue, AudioUnit, Sound Manager, QuickTime MIDI music, zlib and more. Much of
   CoreGraphics, CoreFoundation and Carbon is generated from the SDK headers by
   `tools/gen_api.py`. A call costs about 65 ns.
 - **Objective-C.** The old i386 runtime differs from the 64-bit one. Classes the
@@ -183,6 +183,8 @@ and the end of its log. To add support for a missing function, see
   game.
 - mac32 does not include any games or Apple files; you use your own copies.
 - Game controllers, voice chat input and QuickTime video are not supported yet.
+  QuickTime MIDI music (the Movie Toolbox, as OpenTTD's `qtmidi` driver uses it)
+  has a first version that has not yet run in an app.
 - mac32 does not change anti-cheat. Counter-Strike 1.6 has played on VAC-secured
   servers; games that need an in-memory patch (see above) are best kept to
   servers without VAC, since VAC may treat changed game memory as tampering.
