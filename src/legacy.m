@@ -265,7 +265,6 @@ static int fsspec_make(const char *path, void *spec)
 // The POSIX path an FSSpec that mac32 filled names. spec is a host pointer to
 // the guest's struct. fnfErr: not one of ours (or zeroed); paramErr: buf is
 // too small. Used by FSpMakeFSRef here and by QuickTime's OpenMovieFile.
-int mac32_fsspec_path(const void *spec, char *buf, size_t len);
 int mac32_fsspec_path(const void *spec, char *buf, size_t len)
 {
 	if (!spec || !buf || !len) return paramErr;
@@ -306,8 +305,12 @@ static int w_FSpMakeFSRef(const void *spec, FSRef *ref)
 
 // OpenTTD sets the Finder type 'Midi' on the user's music files so it can
 // recognise them later. mac32 does not change the user's files, and it finds
-// MIDI by content, so this does nothing and succeeds.
-static int w_FSSetCatalogInfo(const FSRef *ref, uint32_t which, const void *info) { return noErr; }
+// MIDI by content, so a request for the Finder info alone does nothing and
+// succeeds. Any other field is not bridged: paramErr, so no caller thinks it was set.
+static int w_FSSetCatalogInfo(const FSRef *ref, uint32_t which, const void *info)
+{
+	return which & ~(uint32_t)kFSCatInfoFinderInfo ? paramErr : noErr;
+}
 
 // FSCatalogInfo, pack 2 on both. Offsets 0-55 match; the permissions field is
 // UInt32[4] (16 bytes) on i386 but FSPermissionInfo (20 bytes, fileSec is 8

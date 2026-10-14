@@ -518,7 +518,8 @@ static void t_MusicTrackGetProperty(uint32_t *args, struct hres *r)
 		// MusicTrackLoopInfo is {Float64, SInt32}: 12 bytes on i386 (a double aligns to 4), 16 here
 		MusicTrackLoopInfo li;
 		UInt32 n = sizeof li;
-		if (!A(2) || *len < 12) { *len = 12; RET(-50); return; }
+		if (!A(2)) { *len = 12; RET(0); return; }		// the size query: noErr, like the real API
+		if (*len < 12) { *len = 12; RET(-50); return; }
 		OSStatus s = MusicTrackGetProperty(t, id, &li, &n);
 		if (!s) {
 			memcpy((char *)G2H(A(2)), &li.loopDuration, 8);

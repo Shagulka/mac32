@@ -18,13 +18,8 @@
 #include <math.h>
 #include <pthread.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
-
-// mac32_fsspec_path (legacy.m) turns an FSSpec that mac32 itself filled in into a
-// POSIX path; it returns an OSErr and never aborts. The weak fallback only lets
-// this file link alone; the strong definition replaces it.
-int mac32_fsspec_path(const void *spec, char *buf, size_t len);
-__attribute__((weak)) int mac32_fsspec_path(const void *s, char *b, size_t n) { (void)s; (void)b; (void)n; return -50; }
 
 // error codes come from the SDK (MacErrors.h)
 enum { TIME_SCALE = 600, MAX_MIDI = 16 << 20 };
@@ -32,7 +27,7 @@ enum { TIME_SCALE = 600, MAX_MIDI = 16 << 20 };
 #define U16AT(a) (*(uint16_t *)G2H(a))
 #define U32AT(a) (*(uint32_t *)G2H(a))
 
-static pthread_mutex_t qlk = PTHREAD_MUTEX_INITIALIZER;	// OpenTTD's music runs on its own thread
+static pthread_mutex_t qlk = PTHREAD_MUTEX_INITIALIZER;	// any guest thread may call these
 static int last_err;						// what GetMoviesError reports
 
 static void set_err(int e) { __atomic_store_n(&last_err, e, __ATOMIC_RELAXED); }
@@ -186,7 +181,10 @@ static void t_NewMovieFromFile(uint32_t *args, struct hres *r)
 			NSString *path = f ? [NSString stringWithUTF8String:f->path] : nil;
 			pthread_mutex_unlock(&qlk);
 			e = noMovieFound;
-			NSData *data = path ? [NSData dataWithContentsOfFile:path] : nil;
+			// stat first: a program may point this at any file, and only a small MIDI file is worth reading
+			struct stat sb;
+			NSData *data = path && !stat(path.fileSystemRepresentation, &sb) && S_ISREG(sb.st_mode) && sb.st_size <= MAX_MIDI
+				? [NSData dataWithContentsOfFile:path] : nil;
 			if (!path) e = paramErr;
 			// only a Standard MIDI file; by content, because OpenTTD's songs end in .gm
 			if (data && data.length >= 4 && data.length <= MAX_MIDI && !memcmp(data.bytes, "MThd", 4)) {
@@ -448,7 +446,7 @@ static void zero_outs(const uint32_t *args, const struct zout *z, size_t n)
 // image compression (ScummVM decodes QuickTime-compressed PICT images with these)
 FAIL(t_FindCodec, codecUnimpErr, { 2, 4 }, { 3, 4 })		// (type, spec, *compressor, *decompressor)
 FAIL(t_DecompressSequenceBeginS, codecUnimpErr, { 0, 4 })	// (*ImageSequence, desc, data, size, port, ...)
-FAIL(t_DecompressSequenceFrameS, codecUnimpErr, { 4, 4 })	// (seq, data, size, inFlags, *outFlags, proc)
+FAIL(t_DecompressSequenceFrameS, codecUnimpErr, { 4, 2 })	// (seq, data, size, inFlags, CodecFlags *outFlags, proc): 2 bytes
 FAIL(t_CDSequenceEnd, paramErr)
 FAIL(t_SetDSequenceMatrix, paramErr)
 FAIL(t_CompressImage, codecUnimpErr)
@@ -490,10 +488,14 @@ static void t_MovieNextInteresting(uint32_t *args, struct hres *r)
 }
 static void t_MediaNextInteresting(uint32_t *args, struct hres *r)
 {
-	// GetMediaNextInterestingDisplayTime, same answer
+	// GetMediaNextInterestingDisplayTime(Media, short flags, TimeValue64 decodeTime,
+	// Fixed rate, TimeValue64 *time, TimeValue64 *duration). The 64-bit decodeTime takes
+	// two stack slots (A(2), A(3)), so rate is A(4) and the out pointers are A(5), A(6).
+	// Same answer: none.
 	(void)r;
-	if (A(4)) U32AT(A(4)) = (uint32_t)-1;
-	if (A(5)) U32AT(A(5)) = 0;
+	int64_t none = -1, zero = 0;
+	if (A(5)) memcpy(G2H(A(5)), &none, 8);
+	if (A(6)) memcpy(G2H(A(6)), &zero, 8);
 }
 
 static void t_FixRatio(uint32_t *args, struct hres *r)

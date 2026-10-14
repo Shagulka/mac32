@@ -599,7 +599,11 @@ needs a run.
   Allocator for SDL_mixer, and the movie recording, GWorld and data-reference
   names that `video_quicktime.dylib` imports. They return an error and clear
   the out-pointers they know. Real video is not built. Needs a run: ScummVM
-  and Tux Paint still start; Half-Life 2 and Portal with their intro.
+  and Tux Paint still start. Valve's `video_quicktime.dylib` looks up
+  `GetGWorldPixMap`, `LockPixels`, `UnlockPixels`, `DisposeGWorld` and
+  `SetGWorld` with `dlsym` before `EnterMovies`. mac32 does not have them, so
+  the video system never starts and the intro is skipped as before.
+  `GetSystemUIMode` would be the next missing call if those are ever added.
 - File records (`src/legacy.m`): `qtmidi` finds a song with
   `FSPathMakeRef`, `FSGetCatalogInfo` and `OpenMovieFile`, which wants an
   `FSSpec`. A 64-bit `FSGetCatalogInfo` does not fill one, so mac32 keeps a
