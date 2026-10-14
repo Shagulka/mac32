@@ -189,6 +189,17 @@ static CFURLRef w_CFURLCreateFromFileSystemRepresentation(void *a, const uint8_t
 static int w_CFURLGetFSRef(CFURLRef u, FSRef *ref) { return CFURLGetFSRef(u, ref); }
 static int w_FSRefMakePath(const FSRef *ref, uint8_t *p, uint32_t max) { return FSRefMakePath(ref, p, max); }
 static int w_FSCompareFSRefs(const FSRef *a, const FSRef *b) { return FSCompareFSRefs(a, b); }
+// FSCatalogInfo differs between i386 and x86_64 (alignment, 64-bit sizes), so
+// only the call without catalog info can pass through. Firefox asks for none.
+// The guest's FSSpec (70 bytes) is not filled in: zero it, as for an unknown file.
+static int w_FSCreateDirectoryUnicode(const FSRef *parent, uint32_t n, const UniChar *name, uint32_t which,
+				      const void *info, FSRef *newRef, void *newSpec, uint32_t *newDirID)
+{
+	if (which && info) return paramErr;
+	int rc = FSCreateDirectoryUnicode(parent, n, name, which, NULL, newRef, NULL, newDirID);
+	if (newSpec) memset(newSpec, 0, 70);
+	return (int16_t)rc;
+}
 
 // ---- CoreGraphics images ----------------------------------------------------------------
 static CGImageRef w_CGBitmapContextCreateImage(CGContextRef c) { return CGBitmapContextCreateImage(c); }
@@ -318,6 +329,7 @@ static void t_strsep(uint32_t *args, struct hres *r)
 }
 // locale_t: host handles; LC_GLOBAL_LOCALE is (locale_t)-1 on both sides
 static locale_t loc_in(g32 g) { return g == 0xffffffffu ? LC_GLOBAL_LOCALE : g ? hobj_unwrap(g) : NULL; }
+locale_t mac32_locale_in(g32 g) { return loc_in(g); }	// for libc3.c
 static g32 loc_out(locale_t l) { return l == LC_GLOBAL_LOCALE ? 0xffffffffu : l ? hobj_wrap(l) : 0; }
 static void t_newlocale(uint32_t *args, struct hres *r) { RET(loc_out(newlocale((int)A(0), A(1) ? G2H(A(1)) : NULL, loc_in(A(2))))); }
 static void t_uselocale(uint32_t *args, struct hres *r) { RET(loc_out(uselocale(loc_in(A(0))))); }
@@ -777,6 +789,7 @@ static struct hfn legacy_fns[] = {
 	G("_CFURLCreateFromFileSystemRepresentation", w_CFURLCreateFromFileSystemRepresentation, "o:ppii"),
 	G("_CFURLGetFSRef", w_CFURLGetFSRef, "b:op"), G("_FSRefMakePath", w_FSRefMakePath, "i:ppu"),
 	G("_FSCompareFSRefs", w_FSCompareFSRefs, "i:pp"),
+	G("_FSCreateDirectoryUnicode", w_FSCreateDirectoryUnicode, "i:pupupppp"),
 	G("_CGBitmapContextCreateImage", w_CGBitmapContextCreateImage, "o:o"), G("_CGImageRelease", w_CGImageRelease, "v:o"),
 	G("_CGContextSetInterpolationQuality", w_CGContextSetInterpolationQuality, "v:oi"),
 	R("_CGDataProviderCreateWithData", t_CGDataProviderCreateWithData),
