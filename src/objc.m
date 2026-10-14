@@ -264,9 +264,15 @@ void objc_image_loaded(struct image *img)
 	// A program whose NSApplication subclass sits in a later dylib never sends
 	// +sharedApplication to it, so NSApp would stay plain. Done after the
 	// unlock: the swap may wait on the main thread.
+	// MAC32_NSAPP_GUESS=0 turns this swap off (read once)
+	static int nsapp_guess = -1;
+	if (nsapp_guess < 0) {
+		const char *e = getenv("MAC32_NSAPP_GUESS");
+		nsapp_guess = !(e && !strcmp(e, "0"));
+	}
 	Class apps[64];
 	int napps = 0;
-	if (NSApp && object_getClass(NSApp) == [NSApplication class])
+	if (nsapp_guess && NSApp && object_getClass(NSApp) == [NSApplication class])
 		for (int i = first_new; i < ngclasses && napps < 64; i++)
 			if (gclasses[i]->host && [gclasses[i]->host isSubclassOfClass:[NSApplication class]])
 				apps[napps++] = gclasses[i]->host;
@@ -572,6 +578,8 @@ static int ui_on_main(id target, const char *sel)
 static int nsapp_guessed;	// NSApp's class came from image loading, not from the program
 static void nsapp_adopt(Class target, int explicit)
 {
+	// already that class: nothing to swap, so do not touch the main queue
+	if (NSApp && object_getClass(NSApp) == target && !(explicit && nsapp_guessed)) return;
 	void (^swap)(void) = ^{
 		if (!NSApp || !gclass_of_host(target)) return;
 		Class cur = object_getClass(NSApp);
@@ -606,8 +614,11 @@ static void call_host(id target, Class super_cls, SEL hsel, const char *selname,
 	// +[ProgramApp sharedApplication] after mac32 made a plain NSApp (see
 	// mac32_early_app): give that object the program's class, so its
 	// sendEvent: and other overrides run (NSValveApplication, SDLApplication).
+	// Only a guest-defined subclass: NSApplication itself, from any thread,
+	// must not wait on the main thread here (that can deadlock).
 	if (!strcmp(selname, "sharedApplication") && object_isClass(target) &&
-	    [(Class)target isSubclassOfClass:[NSApplication class]])
+	    target != (id)[NSApplication class] &&
+	    [(Class)target isSubclassOfClass:[NSApplication class]] && gclass_of_host((Class)target))
 		nsapp_adopt((Class)target, 1);
 	if (want_foreground && !strcmp(selname, "sharedApplication") && object_isClass(target)) {
 		NSApplication *had = NSApp;

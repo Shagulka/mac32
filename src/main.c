@@ -23,11 +23,11 @@ void die(const char *fmt, ...)
 {
 	va_list ap;
 	va_start(ap, fmt);
+	fflush(stdout);	// _exit skips stdio; bin/mac32 sends stdout to the log file. First, so stdout lines come before the error
 	fprintf(stderr, "[mac32] fatal: ");
 	vfprintf(stderr, fmt, ap);
 	fprintf(stderr, "\n");
 	va_end(ap);
-	fflush(stdout);	// _exit skips stdio; bin/mac32 sends stdout to the log file
 	_exit(1);
 }
 

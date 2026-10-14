@@ -108,7 +108,7 @@ What is stubbed or skipped for now (each says so at runtime):
 - sound: Component Manager/AudioUnit/AudioQueue/OpenAL return "no device";
   run with -nosound. Bridging needs 32-bit render callbacks into AudioUnit.
   (Superseded: Step 5 bridged AudioQueue and Sound Manager, and later steps
-  bridged AudioUnit. Games no longer need -nosound.)
+  bridged AudioUnit. Portal 2 plays with sound.)
 - libcef (in-game browser): its static initializers are skipped
   (MAC32_SKIP_INIT, default "libcef.dylib") and cef_initialize & co. are
   overridden ("!name" host entries win over guest exports) to report failure.
@@ -390,7 +390,7 @@ VLC 1.1.12 and 1.0.5 (videolan.org), Firefox 3.6.28 (mozilla.org), OpenTTD
   on the host, eax:edx on i386), R (CGRect) and A (CGAffineTransform) (memory
   on the host; hidden result pointer = first guest arg, callee pops it).
   host_invoke now also returns xmm1.
-- tools/gen_api.py reads CoreGraphics headers: 468 functions generated, 169
+- tools/gen_cg.py (now gen_api.py) reads CoreGraphics headers: 468 functions generated, 169
   skipped (callbacks, arrays of CGFloat/structs, obsoleted). Hand-written
   thunks win. Self-test checks R:R, g:R, A:gg and P:PA.
 - Firefox: pthread_equal must accept 0 ("no thread", NSPR). Next: the rest of

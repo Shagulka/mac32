@@ -377,7 +377,11 @@ static g32 lconv_to_guest(const struct lconv *l)
 	g32 *p = G2H(lconv_buf);
 	char *s[10] = { l->decimal_point, l->thousands_sep, l->grouping, l->int_curr_symbol, l->currency_symbol,
 			l->mon_decimal_point, l->mon_thousands_sep, l->mon_grouping, l->positive_sign, l->negative_sign };
-	for (int i = 0; i < 10; i++) p[i] = gstrdup(s[i] ? s[i] : "");
+	// POSIX lets each call overwrite the last result, so free the old copies
+	for (int i = 0; i < 10; i++) {
+		if (p[i]) gfree(p[i]);
+		p[i] = gstrdup(s[i] ? s[i] : "");
+	}
 	char *c = (char *)(p + 10);
 	char v[14] = { l->int_frac_digits, l->frac_digits, l->p_cs_precedes, l->p_sep_by_space, l->n_cs_precedes,
 		       l->n_sep_by_space, l->p_sign_posn, l->n_sign_posn, l->int_p_cs_precedes, l->int_n_cs_precedes,
@@ -556,7 +560,13 @@ static uint32_t w_wcstoul(const wchar_t *s, uint32_t endp, int base)
 	wchar_t *e;
 	unsigned long v = wcstoul(s, &e, base);
 	if (endp) *(g32 *)G2H(endp) = H2G(e);
-	if (v > UINT32_MAX) return v >= ~(unsigned long)UINT32_MAX ? (uint32_t)v : UINT32_MAX;
+	// the host wraps "-n" to 2^64-n: n below 2^32 matches the guest's wrap;
+	// -2^32 and below is out of range there too (UINT32_MAX, ERANGE)
+	if (v > UINT32_MAX) {
+		if (v > ~(unsigned long)UINT32_MAX) return (uint32_t)v;
+		errno = ERANGE;
+		return UINT32_MAX;
+	}
 	return (uint32_t)v;
 }
 static uint64_t w_wcstoull(const wchar_t *s, uint32_t endp, int base)
