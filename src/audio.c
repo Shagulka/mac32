@@ -10,6 +10,7 @@
 #include "thunks.h"
 #include <AudioToolbox/AudioToolbox.h>
 #include <CoreAudio/CoreAudio.h>
+#include <CoreServices/CoreServices.h>	// FSRefMakePath
 #include <dlfcn.h>
 #include <string.h>
 #include <pthread.h>
@@ -485,17 +486,58 @@ static OSStatus w_MusicDeviceMIDIEvent(AudioUnit u, uint32_t st, uint32_t d1, ui
 static OSStatus w_MusicDeviceSysEx(AudioUnit u, const UInt8 *p, uint32_t n) { return MusicDeviceSysEx(u, p, n); }
 #pragma clang diagnostic pop
 
-// MusicPlayer / MusicSequence (OpenTTD's cocoa_m, mostly): there is no MIDI
-// synth bridge yet, so every call fails. The creators write NULL first so a
-// program that ignores the status still holds a null handle. OpenTTD 1.1.5
-// treats a failed NewMusicPlayer in Start() as "driver not usable" and a
-// failed NewMusicSequence in PlaySong() as "skip this song"; both are safe.
-static void t_MusicNew(uint32_t *args, struct hres *r)
+// MusicPlayer / MusicSequence (OpenTTD's cocoa_m): still in 64-bit AudioToolbox,
+// and a sequence's default graph holds Apple's GM synth. Handles are hobj_wrap
+// handles, the same kind the AUGraph entries take, so MusicSequenceGetAUGraph's
+// result feeds them directly. Dispose frees the host object and leaves the
+// wrapper in the handle maps, as for AUGraph: a later use of a stale handle
+// reaches freed host memory, not the "unknown object" abort, and a new object
+// at the same host address gets the old guest handle back.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+static void t_MusicSequenceLoadSMFWithFlags(uint32_t *args, struct hres *r)
 {
-	if (A(0)) *(g32 *)G2H(A(0)) = 0;
-	RET(-4);	// kAudio_UnimplementedError
+	// seq, const FSRef *(80 opaque bytes, same on both), flags
+	char path[1024];
+	if (!A(1) || FSRefMakePath(G2H(A(1)), (UInt8 *)path, sizeof path)) { RET(-43); return; }	// fnfErr
+	CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)path, (CFIndex)strlen(path), false);
+	if (!url) { RET(-50); return; }
+	// kMusicSequenceLoadSMF_PreserveTracks (0) and _ChannelsToTracks (1) are the same values in both APIs
+	OSStatus s = MusicSequenceFileLoad(hobj_unwrap(A(0)), url, kMusicSequenceFile_MIDIType, A(2));
+	CFRelease(url);
+	RET(s);
 }
-static void t_MusicFail(uint32_t *args, struct hres *r) { (void)args; RET(-4); }
+static void t_MusicTrackGetProperty(uint32_t *args, struct hres *r)
+{
+	// track, propertyID, void *data, UInt32 *ioLength
+	MusicTrack t = hobj_unwrap(A(0));
+	UInt32 id = A(1);
+	if (!A(3)) { RET(-50); return; }		// kAudio_ParamError
+	UInt32 *len = G2H(A(3));
+	if (id == kSequenceTrackProperty_LoopInfo) {
+		// MusicTrackLoopInfo is {Float64, SInt32}: 12 bytes on i386 (a double aligns to 4), 16 here
+		MusicTrackLoopInfo li;
+		UInt32 n = sizeof li;
+		if (!A(2) || *len < 12) { *len = 12; RET(-50); return; }
+		OSStatus s = MusicTrackGetProperty(t, id, &li, &n);
+		if (!s) {
+			memcpy((char *)G2H(A(2)), &li.loopDuration, 8);
+			memcpy((char *)G2H(A(2)) + 8, &li.numberOfLoops, 4);
+			*len = 12;
+		}
+		RET(s);
+		return;
+	}
+	// every other documented property is a plain scalar of the same size on both sides:
+	// OffsetTime, TrackLength (Float64), Mute, Solo (Boolean), AutomatedParameters (UInt32), TimeResolution (SInt16)
+	if (id >= kSequenceTrackProperty_OffsetTime && id <= kSequenceTrackProperty_TimeResolution) {
+		RET(MusicTrackGetProperty(t, id, A(2) ? G2H(A(2)) : NULL, len));
+		return;
+	}
+	LOG("MusicTrackGetProperty: property %u not bridged\n", id);
+	RET(-50);
+}
+#pragma clang diagnostic pop
 
 static struct hfn au[] = {
 	R("_AudioQueueNewOutput", t_AudioQueueNewOutput),
@@ -547,13 +589,16 @@ static struct hfn au[] = {
 	R("_AudioDeviceSetProperty", t_AudioDeviceSetProperty),
 	R("_AudioObjectGetPropertyData", t_AudioObjectGetPropertyData),
 	R("_AudioObjectAddPropertyListener", t_ok), R("_AudioObjectRemovePropertyListener", t_ok),
-	R("_NewMusicSequence", t_MusicNew), R("_NewMusicPlayer", t_MusicNew),
-	R("_DisposeMusicPlayer", t_MusicFail), R("_DisposeMusicSequence", t_MusicFail),
-	R("_MusicPlayerGetTime", t_MusicFail), R("_MusicPlayerPreroll", t_MusicFail),
-	R("_MusicPlayerSetSequence", t_MusicFail), R("_MusicPlayerStart", t_MusicFail),
-	R("_MusicPlayerStop", t_MusicFail), R("_MusicSequenceGetAUGraph", t_MusicFail),
-	R("_MusicSequenceGetIndTrack", t_MusicFail), R("_MusicSequenceGetTrackCount", t_MusicFail),
-	R("_MusicSequenceLoadSMFWithFlags", t_MusicFail), R("_MusicTrackGetProperty", t_MusicFail),
+	G("_NewMusicSequence", NewMusicSequence, "i:O"), G("_NewMusicPlayer", NewMusicPlayer, "i:O"),
+	G("_DisposeMusicPlayer", DisposeMusicPlayer, "i:o"), G("_DisposeMusicSequence", DisposeMusicSequence, "i:o"),
+	G("_MusicPlayerGetTime", MusicPlayerGetTime, "i:op"),	// out Float64 *: 8 bytes on both
+	G("_MusicPlayerPreroll", MusicPlayerPreroll, "i:o"), G("_MusicPlayerSetSequence", MusicPlayerSetSequence, "i:oo"),
+	G("_MusicPlayerStart", MusicPlayerStart, "i:o"), G("_MusicPlayerStop", MusicPlayerStop, "i:o"),
+	G("_MusicSequenceGetAUGraph", MusicSequenceGetAUGraph, "i:oO"),
+	G("_MusicSequenceGetIndTrack", MusicSequenceGetIndTrack, "i:ouO"),
+	G("_MusicSequenceGetTrackCount", MusicSequenceGetTrackCount, "i:op"),
+	R("_MusicSequenceLoadSMFWithFlags", t_MusicSequenceLoadSMFWithFlags), R("_MusicTrackGetProperty", t_MusicTrackGetProperty),
+	G("_AUGraphGetNodeCount", AUGraphGetNodeCount, "i:op"), G("_AUGraphGetIndNode", AUGraphGetIndNode, "i:oup"),
 };
 
 void thunks_audio_init(void) { REGISTER(au); }
