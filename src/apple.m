@@ -13,7 +13,16 @@
 
 // Boolean / OSErr results: the host leaves junk above the low byte/half
 static int w_CFBooleanGetValue(CFBooleanRef b) { return CFBooleanGetValue(b) ? 1 : 0; }
-static int w_Gestalt(uint32_t sel, int32_t *resp) { SInt32 v = 0; OSErr e = Gestalt(sel, &v); if (resp) *resp = v; return e; }
+static int w_Gestalt(uint32_t sel, int32_t *resp)
+{
+	// 64-bit macOS has no QuickTime; quicktime.m stands in for its Movie Toolbox
+	// (OpenTTD asks for 'qtim' before it plays music), so report a late 7.x version
+	if (sel == 'qtim') { if (resp) *resp = 0x07608000; return 0; }
+	SInt32 v = 0;
+	OSErr e = Gestalt(sel, &v);
+	if (resp) *resp = v;
+	return e;
+}
 // The launcher brings itself forward with the old Carbon call, which modern
 // macOS ignores; ask AppKit as well.
 static int w_SetFrontProcess(const ProcessSerialNumber *p)
