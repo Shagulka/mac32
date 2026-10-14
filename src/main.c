@@ -27,6 +27,7 @@ void die(const char *fmt, ...)
 	vfprintf(stderr, fmt, ap);
 	fprintf(stderr, "\n");
 	va_end(ap);
+	fflush(stdout);	// _exit skips stdio; bin/mac32 sends stdout to the log file
 	_exit(1);
 }
 
@@ -167,6 +168,9 @@ static void *churn_thread(void *fn) { gcall((g32)(uintptr_t)fn, 1, 1); return NU
 
 int main(int argc, char **argv)
 {
+	// bin/mac32 redirects stdout to the log file, where full buffering loses the
+	// tail when the game is killed
+	setvbuf(stdout, NULL, _IOLBF, 0);
 	int i = 1;
 	const char *t0 = NULL, *deps = NULL, *selftest = NULL;
 	for (; i < argc && argv[i][0] == '-'; i++) {
@@ -210,6 +214,13 @@ int main(int argc, char **argv)
 		gcall(macho_sym(img, "_test_bench_guest"), 1, 1000000);
 		clock_gettime(CLOCK_MONOTONIC, &t1);
 		double guest_ns = ((t1.tv_sec - t0.tv_sec) * 1e9 + (t1.tv_nsec - t0.tv_nsec)) / 1e6;
+		// the 1000000-call runs above overflow int, so only a small run is checked
+		int b = (int)gcall(macho_sym(img, "_test_bench"), 1, 1000);
+		fprintf(stderr, "test_bench(1000) = %d (want 500500)\n", b);
+		if (b != 500500) {
+			fprintf(stderr, "[mac32] selftest FAILED: test_bench(1000) returned %d, want 500500\n", b);
+			return 1;
+		}
 		fprintf(stderr, "guest->host call: %.0f ns each; guest->guest call: %.1f ns each\n", host_ns, guest_ns);
 		// address space reuse: 40 GB of big blocks, a churning mixed heap,
 		// and 2000 short threads with 8 MB guest stacks each

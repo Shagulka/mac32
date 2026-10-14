@@ -200,12 +200,14 @@ static g32 host_category_imp(id target, const char *sel)
 }
 
 int macho_section(struct image *img, const char *seg, const char *sect, g32 *addr, uint32_t *size);
+static void nsapp_adopt(Class target, int explicit);
 
 void objc_image_loaded(struct image *img)
 {
 	g32 a;
 	uint32_t sz;
 	pthread_mutex_lock(&lk);
+	int first_new = ngclasses;
 	if (!selmap) selmap = [NSMutableDictionary new];
 	if (macho_section(img, "__OBJC", "__message_refs", &a, &sz))
 		for (uint32_t i = 0; i < sz; i += 4) U32(a + i) = canon_sel(G2H(U32(a + i)), U32(a + i));
@@ -259,7 +261,17 @@ void objc_image_loaded(struct image *img)
 	// MAC32_CLSREFS_RO=1: make __cls_refs read-only, to catch whoever overwrites it
 	if (getenv("MAC32_CLSREFS_RO") && macho_section(img, "__OBJC", "__cls_refs", &a, &sz))
 		mprotect(G2H(a & ~0xfffu), ((a + sz + 0xfff) & ~0xfffu) - (a & ~0xfffu), PROT_READ);
+	// A program whose NSApplication subclass sits in a later dylib never sends
+	// +sharedApplication to it, so NSApp would stay plain. Done after the
+	// unlock: the swap may wait on the main thread.
+	Class apps[64];
+	int napps = 0;
+	if (NSApp && object_getClass(NSApp) == [NSApplication class])
+		for (int i = first_new; i < ngclasses && napps < 64; i++)
+			if (gclasses[i]->host && [gclasses[i]->host isSubclassOfClass:[NSApplication class]])
+				apps[napps++] = gclasses[i]->host;
 	pthread_mutex_unlock(&lk);
+	for (int i = 0; i < napps; i++) nsapp_adopt(apps[i], 0);
 }
 
 // ---- type encodings ---------------------------------------------------------
@@ -544,6 +556,45 @@ static int ui_on_main(id target, const char *sel)
 	return 0;
 }
 
+// Give NSApp the class of a program's NSApplication subclass. Only a strict
+// subclass of NSApp's current class qualifies: that lets a deeper subclass
+// (NSValveApplication) replace one that registered first, and never moves NSApp
+// to a shallower class. One exception: explicit is a program's own
+// +sharedApplication on the class. It replaces a class that image loading only
+// guessed (SDL2's SDLApplication beside a Valve game's unrelated
+// NSValveApplication), because the program's own choice wins over a guess.
+// Classes made from guest code add no host ivars (guest ivars live in the i386
+// twin), but check the sizes anyway: object_setClass on a mismatch corrupts the
+// heap. AppKit state belongs to the main thread, so the swap runs there.
+// explicit also blocks until done (call_host needs the class before it sends the
+// message); an image load may run while the main thread waits on us, so it
+// must not block.
+static int nsapp_guessed;	// NSApp's class came from image loading, not from the program
+static void nsapp_adopt(Class target, int explicit)
+{
+	void (^swap)(void) = ^{
+		if (!NSApp || !gclass_of_host(target)) return;
+		Class cur = object_getClass(NSApp);
+		if (target == cur) {
+			if (explicit) nsapp_guessed = 0;
+			return;
+		}
+		if (![target isSubclassOfClass:cur] && !(explicit && nsapp_guessed)) return;
+		if (class_getInstanceSize(cur) != class_getInstanceSize(target)) {
+			LOG("objc: NSApp stays a %s: %s has a different instance size (%zu, %zu)\n",
+			    class_getName(cur), class_getName(target),
+			    class_getInstanceSize(cur), class_getInstanceSize(target));
+			return;
+		}
+		object_setClass(NSApp, target);
+		nsapp_guessed = !explicit;
+		LOG("objc: NSApp is now a %s\n", class_getName(target));
+	};
+	if ([NSThread isMainThread]) swap();
+	else if (explicit) dispatch_sync(dispatch_get_main_queue(), swap);
+	else dispatch_async(dispatch_get_main_queue(), swap);
+}
+
 static void call_host(id target, Class super_cls, SEL hsel, const char *selname,
 		      const uint32_t *ga, struct hres *r, g32 sret)
 {
@@ -555,13 +606,9 @@ static void call_host(id target, Class super_cls, SEL hsel, const char *selname,
 	// +[ProgramApp sharedApplication] after mac32 made a plain NSApp (see
 	// mac32_early_app): give that object the program's class, so its
 	// sendEvent: and other overrides run (NSValveApplication, SDLApplication).
-	// Classes made from guest code add no host ivars, so the swap is safe.
-	if (!strcmp(selname, "sharedApplication") && object_isClass(target) && target != (id)[NSApplication class] &&
-	    [(Class)target isSubclassOfClass:[NSApplication class]] && NSApp &&
-	    object_getClass(NSApp) == [NSApplication class] && gclass_of_host((Class)target)) {
-		object_setClass(NSApp, (Class)target);
-		LOG("objc: NSApp is now a %s\n", class_getName((Class)target));
-	}
+	if (!strcmp(selname, "sharedApplication") && object_isClass(target) &&
+	    [(Class)target isSubclassOfClass:[NSApplication class]])
+		nsapp_adopt((Class)target, 1);
 	if (want_foreground && !strcmp(selname, "sharedApplication") && object_isClass(target)) {
 		NSApplication *had = NSApp;
 		call_host(target, super_cls, hsel, "sharedApplication (first)", ga, r, sret);
