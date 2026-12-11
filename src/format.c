@@ -105,8 +105,9 @@ char *gvformat_objc(const char *fmt, const uint32_t *ap, int *len, const char *(
 			       : snprintf(o, (size_t)need + 1, spec, "(null)");
 			break;
 		}
-		case 'p':
-			on = snprintf(out, sizeof out, "0x%x", *ap++);
+		case 'p':	// with its flags and width: "%018p" is a fixed-width field
+			spec[n++] = 'p'; spec[n] = 0;
+			on = snprintf(out, sizeof out, spec, (void *)(uintptr_t)*ap++);
 			break;
 		case '@':
 			if (obj) {
