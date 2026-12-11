@@ -32,8 +32,16 @@ build:
 clean:
 	rm -rf build mac32 $(APP) dist
 	$(MAKE) -C guest clean
+	$(MAKE) -C tests clean
 
 .PHONY: all guest clean
+
+# The self-test, then every test program in tests/ (32-bit programs that each
+# call one API and check the result; see tests/Makefile)
+test: app
+	bin/mac32 selftest
+	$(MAKE) -C tests run
+.PHONY: test
 
 # An app bundle around the same binary, so the game window has an app identity
 # (Dock, window tools). Launch through Mac32.app/Contents/MacOS/mac32.

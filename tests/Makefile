@@ -1,0 +1,31 @@
+# Test programs: each .c file here is a small 32-bit program that calls one
+# API and checks the result. Exit status 0 is a pass. They need no game files.
+#   make test            (from the top folder) builds and runs them all
+#   make -C tests run T=cf_allocator    runs one
+CC = clang
+CFLAGS = -target i386-apple-macos10.9 -O1 -Wall -fno-builtin -fno-stack-protector \
+         -nostdlib -Wl,-w -Wl,-undefined,dynamic_lookup
+ENGINE = ../Mac32.app/Contents/MacOS/mac32
+T ?= $(patsubst %.c,%,$(wildcard *.c))
+BIN = $(T:%=build/%)
+
+all: $(BIN)
+
+build/%: %.c ../guest/libSystem.tbd | build
+	$(CC) $(CFLAGS) $< ../guest/libSystem.tbd -o $@
+
+build:
+	mkdir -p build
+
+# each program's output goes to build/<name>.log
+run: all
+	@fail=0; for t in $(T); do \
+		"$(ENGINE)" build/$$t > build/$$t.log 2>&1; s=$$?; \
+		if [ $$s = 0 ]; then echo "pass  $$t"; \
+		else echo "FAIL  $$t (status $$s, see tests/build/$$t.log)"; fail=1; fi; \
+	done; exit $$fail
+
+clean:
+	rm -rf build
+
+.PHONY: all run clean
