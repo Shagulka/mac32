@@ -21,9 +21,13 @@ static void put(struct buf *b, const char *s, int n)
 }
 
 char *gvformat_objc(const char *fmt, const uint32_t *ap, int *len, const char *(*obj)(g32));
-char *gvformat(const char *fmt, const uint32_t *ap, int *len) { return gvformat_objc(fmt, ap, len, NULL); }
+// The printf family on macOS prints %@ too: the description of a CoreFoundation
+// or Objective-C object. Feral's string code (Deus Ex: Human Revolution) joins
+// strings with vsnprintf("%@%@", a, b).
+const char *describe_obj_printf(g32 g);
+char *gvformat(const char *fmt, const uint32_t *ap, int *len) { return gvformat_objc(fmt, ap, len, describe_obj_printf); }
 
-// obj renders %@ (NSLog, stringWithFormat:); NULL for plain printf
+// obj renders %@; NULL leaves it out (and still takes its argument)
 char *gvformat_objc(const char *fmt, const uint32_t *ap, int *len, const char *(*obj)(g32))
 {
 	struct buf b = {0};
@@ -110,7 +114,8 @@ char *gvformat_objc(const char *fmt, const uint32_t *ap, int *len, const char *(
 			on = snprintf(out, sizeof out, spec, (void *)(uintptr_t)*ap++);
 			break;
 		case '@':
-			if (obj) {
+			if (!obj) { ap++; break; }
+			{
 				const char *d = obj(*ap++);
 				int need = (int)strlen(d);
 				if (need >= (int)sizeof out) o = malloc((size_t)need + 1);
