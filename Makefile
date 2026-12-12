@@ -71,7 +71,8 @@ app: mac32 guest
 	  '<key>LSItemContentTypes</key><array><string>com.apple.application-bundle</string>' \
 	  '<string>public.unix-executable</string></array></dict></array>' \
 	  '</dict></plist>' > $(APP)/Contents/Info.plist
-	codesign -s - --force $(APP) 2>/dev/null || true
+	codesign -s - --force $(APP)/Contents/MacOS/guest/*.dylib
+	codesign -s - --force $(APP)
 .PHONY: app
 
 # mac32 on your PATH: links bin/mac32 into $(PREFIX)/bin (the engine stays here)
