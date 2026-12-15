@@ -24,6 +24,8 @@
 - (void)invokeUsingIMP:(IMP)imp;
 @end
 
+int objc_double_arg(const char *sel, unsigned n);	// objc_doubles.c (generated)
+
 static pthread_mutex_t lk = PTHREAD_RECURSIVE_MUTEX_INITIALIZER;
 static int want_foreground;	// see mac32_become_foreground
 
@@ -299,8 +301,10 @@ static enum st_kind struct_kind(const char *t)
 	return ST_NONE;
 }
 
-// guest -> host value for one argument; returns guest words consumed
-static int arg_g2h(const char *t, const uint32_t *g, void *out, g32 *outparam)
+// guest -> host value for one argument; returns guest words consumed. A "d"
+// in the host signature is a CGFloat (a float in 32-bit code) unless
+// `real_double` says the SDK declares a double there (objc_doubles.c).
+static int arg_g2h(const char *t, const uint32_t *g, void *out, g32 *outparam, int real_double)
 {
 	t = skipq(t);
 	*outparam = 0;
@@ -315,7 +319,10 @@ static int arg_g2h(const char *t, const uint32_t *g, void *out, g32 *outparam)
 	case 'q': *(int64_t *)out = (int32_t)g[0]; return 1;	// NSInteger was 32-bit
 	case 'Q': *(uint64_t *)out = g[0]; return 1;
 	case 'f': memcpy(out, g, 4); return 1;
-	case 'd': memcpy(out, g, 8); return 2;
+	case 'd':
+		if (real_double) { memcpy(out, g, 8); return 2; }
+		{ float f; memcpy(&f, g, 4); *(double *)out = f; }
+		return 1;
 	case '@': case '#': *(id *)out = objc_unwrap(g[0]); return 1;
 	case ':': *(SEL *)out = g[0] ? sel_registerName(G2H(g[0])) : NULL; return 1;
 	case '*': *(char **)out = g[0] ? G2H(g[0]) : NULL; return 1;
@@ -668,7 +675,8 @@ static void call_host(id target, Class super_cls, SEL hsel, const char *selname,
 	for (NSUInteger i = 2; i < n && i < 16; i++) {
 		const char *t = [sig getArgumentTypeAtIndex:i];
 		memset(buf, 0, sizeof buf);
-		ga += arg_g2h(t, ga, buf, &outp[i]);
+		int real_double = *skipq(t) == 'd' && objc_double_arg(sel_getName(hsel), (unsigned)(i - 2));
+		ga += arg_g2h(t, ga, buf, &outp[i], real_double);
 		if (outp[i]) {			// id * out-parameter
 			outv[i] = nil;
 			id *p = &outv[i];
