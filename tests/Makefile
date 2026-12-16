@@ -1,7 +1,7 @@
 # Test programs: each .c file here is a small 32-bit program that calls one
 # API and checks the result. Exit status 0 is a pass. They need no game files.
 #   make test            (from the top folder) builds and runs them all
-#   make -C tests run T=cf_allocator    runs one
+#   make -C tests run T=smoke           runs one
 CC = clang
 CFLAGS = -target i386-apple-macos10.9 -O1 -Wall -fno-builtin -fno-stack-protector \
          -nostdlib -Wl,-w -Wl,-undefined,dynamic_lookup
