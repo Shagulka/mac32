@@ -477,6 +477,35 @@ static int w_inet_pton(int af, const char *s, void *d) { return inet_pton(af, s,
 static void t_inet_ntop(uint32_t *args, struct hres *r) { RET(inet_ntop((int)A(0), G2H(A(1)), G2H(A(2)), A(3)) ? A(2) : 0); }
 static uint32_t w_if_nametoindex(const char *n) { return if_nametoindex(n); }
 static int w_socketpair(int d, int t, int p, int *sv) { return socketpair(d, t, p, sv); }
+
+#include <fcntl.h>
+#include <errno.h>
+#include <semaphore.h>
+
+static void t_sem_open(uint32_t *args, struct hres *r)
+{
+    const char *name = (const char *)G2H(A(0));
+    int flags = (int)A(1);
+
+    sem_t *s = (flags & O_CREAT)
+        ? sem_open(name, flags, (mode_t)A(2), (unsigned)A(3))
+        : sem_open(name, flags);
+
+    if (s == SEM_FAILED) {
+        RET(UINT32_MAX);
+        return;
+    }
+
+    if ((uintptr_t)s >= UINT32_MAX) {
+        sem_close(s);
+        errno = EOVERFLOW;
+        RET(UINT32_MAX);
+        return;
+    }
+
+    RET((uintptr_t)s);
+}
+
 static int w_sem_init(sem_t *s, int ps, uint32_t v) { return sem_init(s, ps, v); }
 static int w_sem_wait(sem_t *s) { return sem_wait(s); }
 static int w_sem_post(sem_t *s) { return sem_post(s); }
@@ -732,6 +761,10 @@ static struct hfn legacy_fns[] = {
 	D("_kCFPreferencesCurrentApplication", 4, init_cfprefs_app), D("_in6addr_any", 16, init_in6addr_any),
 	G("_inet_pton", w_inet_pton, "i:ipp"), R("_inet_ntop", t_inet_ntop), G("_if_nametoindex", w_if_nametoindex, "u:p"),
 	G("_socketpair", w_socketpair, "i:iiip"), G("_socketpair$UNIX2003", w_socketpair, "i:iiip"),
+	R("_sem_open", t_sem_open),
+	G("_sem_close", sem_close, "i:p"),
+	G("_sem_trywait", sem_trywait, "i:p"),
+	G("_sem_unlink", sem_unlink, "i:p"),
 	G("_sem_init", w_sem_init, "i:piu"), G("_sem_wait", w_sem_wait, "i:p"), G("_sem_wait$UNIX2003", w_sem_wait, "i:p"),
 	G("_sem_post", w_sem_post, "i:p"), G("_sem_destroy", w_sem_destroy, "i:p"),
 	G("_poll", w_poll, "i:pui"), G("_poll$UNIX2003", w_poll, "i:pui"),
