@@ -1200,6 +1200,20 @@ static void cxx_special(id self, const char *name)
 static void cxx_destruct_imp(id self, SEL _cmd) { (void)_cmd; cxx_special(self, ".cxx_destruct"); }
 static id cxx_construct_imp(id self, SEL _cmd) { (void)_cmd; cxx_special(self, ".cxx_construct"); return self; }
 
+// class_getInstanceMethod can run a class's +initialize, which is guest code,
+// while its image is still loading. Reading the method lists runs nothing.
+static Method quiet_method(Class c, SEL s)
+{
+	for (; c; c = class_getSuperclass(c)) {
+		unsigned n = 0;
+		Method *m = class_copyMethodList(c, &n), hit = NULL;
+		for (unsigned i = 0; i < n && !hit; i++) if (method_getName(m[i]) == s) hit = m[i];
+		free(m);
+		if (hit) return hit;
+	}
+	return NULL;
+}
+
 static void install(Class cls, Class lookup, struct gmeth *m, int n, int meta)
 {
 	for (int i = 0; i < n; i++) {
@@ -1212,7 +1226,7 @@ static void install(Class cls, Class lookup, struct gmeth *m, int n, int meta)
 			continue;
 		}
 		SEL s = sel_registerName(m[i].sel);
-		Method hm = meta ? class_getClassMethod(lookup, s) : class_getInstanceMethod(lookup, s);
+		Method hm = quiet_method(meta ? object_getClass(lookup) : lookup, s);
 		const char *t = hm ? method_getTypeEncoding(hm) : host_types(m[i].types);
 		class_replaceMethod(cls, s, fwd_for(t), t);
 	}
@@ -1313,7 +1327,7 @@ static void add_outlet_setters(Class c, struct gclass *gc)
 		char sel[256];
 		snprintf(sel, sizeof sel, "set%c%s:", toupper((unsigned char)name[0]), name + 1);
 		SEL s = sel_registerName(sel);
-		if (class_getInstanceMethod(c, s) || find_imp(gc, sel, 0, NULL)) continue;
+		if (quiet_method(c, s) || find_imp(gc, sel, 0, NULL)) continue;
 		class_addMethod(c, s, (IMP)outlet_setter, "v@:@");
 	}
 }

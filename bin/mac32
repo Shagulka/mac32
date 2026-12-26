@@ -196,7 +196,8 @@ cmd_check() {
 	[ $kind = steam ] && for d in bin/osx32 bin .; do [ -e "$path/$d/libtier0.dylib" ] && { lib=(-L "$path/$d"); break; }; done
 	[ $kind = app ] && lib=(-L "$path/Contents/Frameworks" -L "$dir")
 	local out missing
-	out=$("$engine" -v "${lib[@]}" --deps "$exe" 2>&1)
+	local rc=0
+	out=$("$engine" -v "${lib[@]}" --deps "$exe" 2>&1) || rc=$?
 	missing=$(printf '%s\n' "$out" | sed -n 's/^\[mac32\] unresolved \(_[^ ]*\) .*/\1/p' | sort -u)
 	local n
 	n=$(printf '%s' "$missing" | grep -c .)
@@ -209,6 +210,7 @@ cmd_check() {
 		[ "$n" -gt $all ] && echo "    ... and $((n - all)) more (mac32 check --all shows them)"
 	fi
 	echo "  libraries it opens later (plugins) are not checked; run it to find out"
+	[ $rc = 0 ] || { echo "  mac32 stopped while loading it (status $rc), so this list may be short"; return 1; }
 }
 
 # ---- scan ----------------------------------------------------------------------------------
