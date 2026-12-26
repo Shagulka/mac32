@@ -80,6 +80,25 @@ If an API simply cannot work on modern macOS, fail the way the API itself
 defines failure (an error code, `NULL`), with a comment saying why. Programs
 usually cope with that better than with a crash.
 
+## Tests
+
+`make test` runs `mac32 selftest` and then every program in `tests/`. Each one
+is a small 32-bit program that calls one API and checks the result; exit status
+0 is a pass. They need no game files and run in under a second each.
+
+When you add or fix a bridge, add a test for it: a `tests/<name>.c` file with a
+`main`. Declare the functions you call yourself, with their i386 types (the SDK
+headers no longer describe i386), and assert the i386 size of any struct you
+pass. `make -C tests run T=<name>` runs one test; its output is in
+`tests/build/<name>.log`.
+
+Test programs are linked as 32-bit code, which the linker in Xcode 27 no longer
+does. Use an older Xcode for the whole build, for example:
+
+```bash
+DEVELOPER_DIR=/Applications/Xcode-26.2.app/Contents/Developer make test
+```
+
 ## Game patches
 
 A bug in a game's own code, one that would stop it on any Mac, gets a patch in
@@ -89,7 +108,7 @@ the patch does.
 
 ## Before you send a change
 
-- `make` builds without warnings, and `mac32 selftest` passes.
+- `make` builds without warnings, and `make test` passes.
 - Programs that worked still work (Portal 2 is the long test, if you own it).
 - Write comments that say why, not what. The code uses tabs and C99/Objective-C.
 - Never commit game files, Apple files, or code from leaked sources.
