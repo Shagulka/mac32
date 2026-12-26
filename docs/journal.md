@@ -169,6 +169,8 @@ in edx:eax.
 - System class handles carry an i386 class layout, because `[super x]` in a
   category's class method reads the class's isa (VLC's AppleRemote.m).
 - Categories can come before the module that has their class (Celestia).
+- `class_getInstanceMethod` can send a class `+initialize`, which is guest code.
+  While an image loads, read the method lists instead (Firefox, Adium).
 - Nib outlets: AppKit calls `set<Outlet>:` if the object answers it, else writes
   a host ivar, and never uses KVC. Each guest object ivar without a setter gets
   one. Host classes are made at load, so nibs can create them.
