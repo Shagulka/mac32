@@ -629,3 +629,11 @@ needs a run.
   having music files, and the build has only `no_music.obm`, so a test needs a
   small MIDI file and a music set under a scratch home. Real QuickTime video
   (`valve.mov`, ScummVM's codecs) is not built.
+
+## Step 18: Xcode 27, and portals that draw wrong (2026-12-26)
+
+- Xcode 27's linker has no i386. `tools/get-ld64.sh` builds Apple's older ld64
+  and `guest/link32.mk` uses it when it is needed.
+- Still open: Boris saw odd graphics around portals during the game tests on
+  this build. It does not stop play. No cause found yet, and not known: which
+  of Portal and Portal 2 shows it, and whether version 0.1 did too.
