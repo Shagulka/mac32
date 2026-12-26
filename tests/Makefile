@@ -2,17 +2,17 @@
 # API and checks the result. Exit status 0 is a pass. They need no game files.
 #   make test            (from the top folder) builds and runs them all
 #   make -C tests run T=smoke           runs one
-CC = clang
+include ../guest/link32.mk
 CFLAGS = -target i386-apple-macos10.9 -O1 -Wall -fno-builtin -fno-stack-protector \
-         -nostdlib -Wl,-w -Wl,-undefined,dynamic_lookup
+         -nostdlib -Wl,-w -Wl,-undefined,dynamic_lookup $(LINK32)
 ENGINE = ../Mac32.app/Contents/MacOS/mac32
 T ?= $(patsubst %.c,%,$(wildcard *.c))
 BIN = $(T:%=build/%)
 
 all: $(BIN)
 
-build/%: %.c ../guest/libSystem.tbd | build
-	$(CC) $(CFLAGS) $< ../guest/libSystem.tbd -o $@
+build/%: %.c ../guest/libSystem.$(STUB) | build
+	$(CC) $(CFLAGS) $< ../guest/libSystem.$(STUB) -o $@
 
 build:
 	mkdir -p build

@@ -57,6 +57,7 @@ You need the Xcode command line tools.
 git clone https://github.com/Shagulka/mac32.git
 cd mac32
 tools/get-llvm.sh     # LLVM's libunwind and libc++abi sources, about 45 MB
+tools/get-ld64.sh     # Apple's older linker, for an Xcode that cannot link 32-bit code
 make
 make install          # optional: links the mac32 command into ~/.local/bin
 ```

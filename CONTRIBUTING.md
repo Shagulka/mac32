@@ -95,12 +95,9 @@ headers no longer describe i386), and assert the i386 size of any struct you
 pass. `make -C tests run T=<name>` runs one test; its output is in
 `tests/build/<name>.log`.
 
-Test programs are linked as 32-bit code, which the linker in Xcode 27 no longer
-does. Use an older Xcode for the whole build, for example:
-
-```bash
-DEVELOPER_DIR=/Applications/Xcode-26.2.app/Contents/Developer make test
-```
+Test programs and the libraries in `guest/` are linked as 32-bit code, which the
+linker in Xcode 27 no longer does. Run `tools/get-ld64.sh` once: it builds
+Apple's older linker, and `make` uses it when Xcode's own cannot do the job.
 
 ## Game patches
 
