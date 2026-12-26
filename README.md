@@ -194,7 +194,8 @@ and the end of its log. To add support for a missing function, see
   servers; games that need an in-memory patch (see above) are best kept to
   servers without VAC, since VAC may treat changed game memory as tampering.
 - Signals are not delivered to 32-bit code.
-- Portals can draw with odd graphics. It does not stop play.
+- Portals can draw with odd graphics ([#5](https://github.com/Shagulka/mac32/issues/5)).
+  Other open problems are in the [issues](https://github.com/Shagulka/mac32/issues).
 
 ## Credits and license
 
