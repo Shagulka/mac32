@@ -73,8 +73,8 @@ struct gclass {
 	int nim, ncm;
 	Class host;			// dynamic host subclass
 };
-static struct gclass *gclasses[256];
-static int ngclasses;
+static struct gclass **gclasses;	// grows by doubling
+static int ngclasses, capgclasses;
 static struct map gcls_by_addr;		// guest cls/meta struct -> gclass*
 static struct map gcls_by_host;		// host Class -> gclass*
 
@@ -130,6 +130,11 @@ static void register_class(g32 cls)
 	gc->host_super = G2H(U32(cls + C_SUPER));	// still a name at this point
 	read_methods(U32(cls + C_METHODS), &gc->im, &gc->nim);
 	read_methods(U32(gc->meta + C_METHODS), &gc->cm, &gc->ncm);
+	if (ngclasses == capgclasses) {
+		capgclasses = capgclasses ? capgclasses * 2 : 256;
+		gclasses = realloc(gclasses, (size_t)capgclasses * sizeof *gclasses);
+		if (!gclasses) die("out of memory for classes");
+	}
 	gclasses[ngclasses++] = gc;
 	map_put(&gcls_by_addr, cls, (uint64_t)(uintptr_t)gc);
 	map_put(&gcls_by_addr, gc->meta, (uint64_t)(uintptr_t)gc);
