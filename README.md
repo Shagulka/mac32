@@ -33,6 +33,10 @@ Support for more apps is on the way. To see whether an app will run, use
 `mac32 check`: it lists the system calls the app needs that mac32 does not
 support yet.
 
+### Downstream projects
+
+- [DiRT 3 Launcher for Apple Silicon](https://github.com/PipeKnight/dirt3-apple-silicon-launcher) packages a patched mac32 runtime for Feral Interactive’s 32-bit Mac port of DiRT 3 Complete Edition. It requires the user’s installed Steam or standalone Mac copy. The launcher applies game-specific patches.
+
 <p>
 <img src="docs/images/hl2-trainstation.jpg" width="49%" alt="Half-Life 2 under mac32">
 <img src="docs/images/cs16-dust2.jpg" width="49%" alt="Counter-Strike 1.6 under mac32">
