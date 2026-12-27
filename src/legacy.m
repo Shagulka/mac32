@@ -1,3 +1,5 @@
+#include <CoreAudio/CoreAudio.h>
+#include <CoreAudio/AudioHardwareDeprecated.h>
 // Calls from programs built for Mac OS X 10.4-10.6: the old crt1 start-up
 // hooks, global errno/tzname, gzip, CoreGraphics images, ColorSync and
 // assorted CoreServices calls (first case: OpenTTD 1.1).
@@ -506,9 +508,173 @@ static void t_sem_open(uint32_t *args, struct hres *r)
     RET((uintptr_t)s);
 }
 
+
+// mac32 AGL renderer queries v1. Guest handles are opaque, never host pointers.
+#include <ApplicationServices/ApplicationServices.h>
+#include <OpenGL/OpenGL.h>
+#include <pthread.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <stdint.h>
+
+struct m32_agl_set {
+    CGLRendererInfoObj info;
+    uint32_t base, count;
+    struct m32_agl_set *next;
+};
+static pthread_mutex_t m32_agl_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct m32_agl_set *m32_agl_sets;
+static uint32_t m32_agl_serial = 1;
+
+static void m32_agl_query(uint32_t *args, struct hres *r)
+{
+    RET(0);
+    int32_t n = (int32_t)A(1);
+    if (n < 0 || n > 256 || (n && !A(0))) return;
+    const CGDirectDisplayID *ids = (const CGDirectDisplayID *)G2H(A(0));
+    uint32_t mask = n ? 0 : UINT32_MAX;
+    for (int32_t i = 0; i < n; ++i) {
+        uint32_t bit = CGDisplayIDToOpenGLDisplayMask(ids[i]);
+        if (!bit) { LOG("agl: invalid display %u\n", (unsigned)ids[i]); return; }
+        mask |= bit;
+    }
+    CGLRendererInfoObj info = NULL;
+    GLint count = 0;
+    CGLError err = CGLQueryRendererInfo(mask, &info, &count);
+    LOG("agl: mask=%x count=%d error=%d\n", mask, count, (int)err);
+    if (err || !info) return;
+    struct m32_agl_set *s = calloc(1, sizeof *s);
+    if (!s || count <= 0) { free(s); CGLDestroyRendererInfo(info); return; }
+    s->info = info;
+    s->count = (uint32_t)count;
+    pthread_mutex_lock(&m32_agl_lock);
+    if (s->count > UINT32_MAX - m32_agl_serial) {
+        pthread_mutex_unlock(&m32_agl_lock);
+        free(s); CGLDestroyRendererInfo(info); return;
+    }
+    s->base = m32_agl_serial;
+    m32_agl_serial += s->count;
+    s->next = m32_agl_sets;
+    m32_agl_sets = s;
+    RET(s->base);
+    pthread_mutex_unlock(&m32_agl_lock);
+}
+
+// Called with the mutex held. Any member identifies the whole query.
+static struct m32_agl_set **m32_agl_find(uint32_t h)
+{
+    struct m32_agl_set **p = &m32_agl_sets;
+    while (*p && h - (*p)->base >= (*p)->count) p = &(*p)->next;
+    return p;
+}
+
+static void m32_agl_next(uint32_t *args, struct hres *r)
+{
+    uint32_t h = A(0);
+    pthread_mutex_lock(&m32_agl_lock);
+    struct m32_agl_set *s = *m32_agl_find(h);
+    RET(s && h - s->base + 1 < s->count ? h + 1 : 0);
+    pthread_mutex_unlock(&m32_agl_lock);
+}
+
+static void m32_agl_describe(uint32_t *args, struct hres *r)
+{
+    RET(0);
+    if (!A(2)) return;
+    uint32_t h = A(0), prop = A(1);
+    GLint value = 0;
+    int ok = 0;
+    pthread_mutex_lock(&m32_agl_lock);
+    struct m32_agl_set *s = *m32_agl_find(h);
+    if (s) {
+        GLint i = (GLint)(h - s->base);
+        if (prop == 120 || prop == 121) {
+            CGLRendererProperty mb = prop == 120 ? kCGLRPVideoMemoryMegabytes
+                                                   : kCGLRPTextureMemoryMegabytes;
+            if (!CGLDescribeRenderer(s->info,i,mb,&value) && value >= 0) {
+                // Legacy signed byte count. Keep whole MiB below INT32_MAX.
+                value = (value > 2047 ? 2047 : value) * 1048576;
+                ok = 1;
+            }
+        }
+        if (!ok) {
+            ok = !CGLDescribeRenderer(s->info,i,(CGLRendererProperty)prop,&value);
+            if ((prop == 120 || prop == 121) && value < 0) ok = 0;
+        }
+    }
+    pthread_mutex_unlock(&m32_agl_lock);
+    LOG("agl: handle=%u prop=%u value=%d ok=%d\n", h, prop, value, ok);
+    if (ok) *(GLint *)G2H(A(2)) = value;
+    RET(ok);
+}
+
+static void m32_agl_destroy(uint32_t *args, struct hres *r)
+{
+    pthread_mutex_lock(&m32_agl_lock);
+    struct m32_agl_set **p = m32_agl_find(A(0)), *s = *p;
+    if (s) *p = s->next;
+    pthread_mutex_unlock(&m32_agl_lock);
+    if (s) { CGLDestroyRendererInfo(s->info); free(s); }
+    RET(0);
+}
+
+#include <mach/mach.h>
+#include <mach/semaphore.h>
+#include <mach/task.h>
+#include <mach/sync_policy.h>
+
+_Static_assert(sizeof(semaphore_t) == 4,
+               "Unexpected Mach semaphore size");
+
+static void m32_semaphore_create(uint32_t *args, struct hres *r)
+{
+    if (!A(1)) {
+        RET(KERN_INVALID_ARGUMENT);
+        return;
+    }
+
+    semaphore_t sem = MACH_PORT_NULL;
+
+    kern_return_t kr = semaphore_create(
+        (task_t)A(0),
+        &sem,
+        (sync_policy_t)A(2),
+        (int32_t)A(3)
+    );
+
+    if (kr == KERN_SUCCESS)
+        *(uint32_t *)G2H(A(1)) = sem;
+
+    LOG("mach-sem: create task=%u sem=%u policy=%d value=%d kr=%d\n",
+        A(0), sem, (int32_t)A(2), (int32_t)A(3), kr);
+
+    RET(kr);
+}
+
+static void m32_semaphore_timedwait(uint32_t *args, struct hres *r)
+{
+    mach_timespec_t timeout = {
+        .tv_sec = A(1),
+        .tv_nsec = (int32_t)A(2)
+    };
+
+    RET(semaphore_timedwait(
+        (semaphore_t)A(0), timeout
+    ));
+}
+
+
+static void m32_audio_add_listener(uint32_t *args, struct hres *r)
+{
+    LOG("audio-listener: property=0x%08x callback=0x%08x userdata=0x%08x\n",
+        A(0), A(1), A(2));
+    RET(kAudioHardwareUnsupportedOperationError);
+}
+
 static int w_sem_init(sem_t *s, int ps, uint32_t v) { return sem_init(s, ps, v); }
 static int w_sem_wait(sem_t *s) { return sem_wait(s); }
 static int w_sem_post(sem_t *s) { return sem_post(s); }
+
 static int w_sem_destroy(sem_t *s) { return sem_destroy(s); }
 static int w_poll(struct pollfd *f, uint32_t n, int t) { return poll(f, n, t); }
 static void t_setcancelstate(uint32_t *args, struct hres *r)
@@ -561,8 +727,33 @@ static double w_rint(double x) { return rint(x); }
 static int32_t w_lrint(double x) { return (int32_t)lrint(x); }
 static int32_t w_lrintf(float x) { return (int32_t)lrintf(x); }
 static int w_fpclassifyd(double x) { return fpclassify(x); }
+static int w_fpclassifyf(float x) { return fpclassify(x); }
 static int w_mlock(void *p, uint32_t n) { return mlock(p, n); }
 static int w_munlock(void *p, uint32_t n) { return munlock(p, n); }
+static int w_madvise(void *p, uint32_t n, int adv) { return madvise(p, n, adv); }
+static void t_if_indextoname(uint32_t *args, struct hres *r)
+{
+	char *p = if_indextoname(A(0), G2H(A(1)));
+	RET(p ? A(1) : 0);
+}
+static int w_inet_net_pton(int af, const char *p, void *d, uint32_t sz) { return inet_net_pton(af, p, d, sz); }
+static void t_getservbyport(uint32_t *args, struct hres *r)
+{
+	struct servent *s = getservbyport((int)A(0), A(1) ? G2H(A(1)) : NULL);
+	if (!s) { RET(0); return; }
+	static g32 gbuf;
+	if (!gbuf) gbuf = gcalloc(1, 256);
+	uint32_t *u = G2H(gbuf);
+	g32 nm = gbuf + 32;
+	g32 pr = gbuf + 128;
+	g32 al = gbuf + 16;
+	snprintf(G2H(nm), 96, "%s", s->s_name ? s->s_name : "");
+	snprintf(G2H(pr), 64, "%s", s->s_proto ? s->s_proto : "");
+	*(uint32_t *)G2H(al) = 0;
+	u[0] = nm; u[1] = al; u[2] = (uint32_t)s->s_port; u[3] = pr;
+	RET(gbuf);
+}
+static int w_RunCurrentEventLoop(double t) { return (int)RunCurrentEventLoop(t); }
 static int w_mkstemp(char *t) { return mkstemp(t); }
 static void w_swab(const void *a, void *b, int n) { swab(a, b, n); }
 static int w_fchdir(int fd) { return fchdir(fd); }
@@ -764,7 +955,20 @@ static struct hfn legacy_fns[] = {
 	R("_sem_open", t_sem_open),
 	G("_sem_close", sem_close, "i:p"),
 	G("_sem_trywait", sem_trywait, "i:p"),
+	G("_AudioHardwareGetPropertyInfo", AudioHardwareGetPropertyInfo, "i:upp"),
+	R("_semaphore_create", m32_semaphore_create),
+	G("_semaphore_destroy", semaphore_destroy, "i:uu"),
+	G("_semaphore_wait", semaphore_wait, "i:u"),
+	G("_semaphore_signal", semaphore_signal, "i:u"),
+	G("_semaphore_signal_all", semaphore_signal_all, "i:u"),
+	R("_semaphore_timedwait", m32_semaphore_timedwait),
+	G("_semaphore_wait_signal", semaphore_wait_signal, "i:uu"),
+	R("_AudioHardwareAddPropertyListener", m32_audio_add_listener),
 	G("_sem_unlink", sem_unlink, "i:p"),
+	R("_aglQueryRendererInfoForCGDirectDisplayIDs", m32_agl_query),
+	R("_aglDescribeRenderer", m32_agl_describe),
+	R("_aglNextRendererInfo", m32_agl_next),
+	R("_aglDestroyRendererInfo", m32_agl_destroy),
 	G("_sem_init", w_sem_init, "i:piu"), G("_sem_wait", w_sem_wait, "i:p"), G("_sem_wait$UNIX2003", w_sem_wait, "i:p"),
 	G("_sem_post", w_sem_post, "i:p"), G("_sem_destroy", w_sem_destroy, "i:p"),
 	G("_poll", w_poll, "i:pui"), G("_poll$UNIX2003", w_poll, "i:pui"),
@@ -776,8 +980,11 @@ static struct hfn legacy_fns[] = {
 	G("_daemon", w_daemon, "i:ii"), G("_daemon$1050", w_daemon, "i:ii"),
 	R("_backtrace", t_backtrace), R("_backtrace_symbols_fd", t_nothing),
 	R("___vsprintf_chk", t_vsprintf_chk), R("_syslog", t_syslog),
-	G("_rint", w_rint, "d:d"), G("_lrint", w_lrint, "i:d"), G("_lrintf", w_lrintf, "i:f"), G("___fpclassifyd", w_fpclassifyd, "i:d"),
-	G("_mlock", w_mlock, "i:pu"), G("_munlock", w_munlock, "i:pu"), G("_mkstemp", w_mkstemp, "i:p"),
+	G("_rint", w_rint, "d:d"), G("_lrint", w_lrint, "i:d"), G("_lrintf", w_lrintf, "i:f"), G("___fpclassifyd", w_fpclassifyd, "i:d"), G("___fpclassifyf", w_fpclassifyf, "i:f"),
+	G("_mlock", w_mlock, "i:pu"), G("_munlock", w_munlock, "i:pu"), G("_madvise", w_madvise, "i:pui"), G("_mkstemp", w_mkstemp, "i:p"),
+	R("_if_indextoname", t_if_indextoname), G("_inet_net_pton", w_inet_net_pton, "i:ippu"), R("_getservbyport", t_getservbyport),
+	R("_malloc_default_zone", t_zero), R("_malloc_get_all_zones", t_zero), R("_malloc_zone_print", t_nothing),
+	G("_RunCurrentEventLoop", w_RunCurrentEventLoop, "i:d"),
 	G("_swab", w_swab, "v:ppi"), G("_fchdir", w_fchdir, "i:i"), G("_setpriority", w_setpriority, "i:iui"),
 	G("_putenv", w_putenv, "i:p"), G("_putenv$UNIX2003", w_putenv, "i:p"), G("_link", w_link, "i:pp"),
 	G("___popcountsi2", w_popcount, "i:u"), G("_uname", w_uname, "i:p"), G("_srandomdev", w_srandomdev, "v:"),

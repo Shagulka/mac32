@@ -10,6 +10,9 @@
 #import <CFNetwork/CFNetwork.h>
 #import <SystemConfiguration/SystemConfiguration.h>
 #include "thunks.h"
+#include "metal_present.h"
+
+static int w_CGLFlushDrawable(CGLContextObj c) { return m32_metal_present_cgl(c); }
 
 // Boolean / OSErr results: the host leaves junk above the low byte/half
 static int w_CFBooleanGetValue(CFBooleanRef b) { return CFBooleanGetValue(b) ? 1 : 0; }
@@ -66,7 +69,17 @@ static uint32_t w_GetCurrentEventButtonState(void)
 	}
 	return state;
 }
-static int w_CGWarpMouseCursorPosition(float x, float y) { return CGWarpMouseCursorPosition(CGPointMake(x, y)); }
+static int w_CGWarpMouseCursorPosition(float x, float y)
+{
+	double dx = x, dy = y;
+	if (m32_fs_is_active()) {
+		m32_fs_unmap_cg_point(&dx, &dy, 0);
+		CGError e = CGWarpMouseCursorPosition(CGPointMake(dx, dy));
+		CGAssociateMouseAndMouseCursorPosition(true);
+		return e;
+	}
+	return CGWarpMouseCursorPosition(CGPointMake(dx, dy));
+}
 static int32_t w_CFArrayGetCount(CFArrayRef a) { return (int32_t)CFArrayGetCount(a); }
 static const void *w_CFArrayGetValueAtIndex(CFArrayRef a, int32_t i) { return CFArrayGetValueAtIndex(a, i); }
 static int32_t w_CFDataGetLength(CFDataRef d) { return (int32_t)CFDataGetLength(d); }
@@ -155,6 +168,8 @@ static CFDictionaryRef mode_dict(CGDisplayModeRef m)
 	d[@"Mode"] = @(CGDisplayModeGetIODisplayModeID(m));
 	d[@"IOFlags"] = @(CGDisplayModeGetIOFlags(m));
 	d[@"UsableForDesktopGUI"] = @(CGDisplayModeIsUsableForDesktopGUI(m));
+	d[@"SafeForHardware"] = @YES;
+	d[@"Stretched"] = @NO;
 	return (CFDictionaryRef)CFBridgingRetain(d);
 }
 static void t_CGDisplayAvailableModes(uint32_t *args, struct hres *r)
@@ -162,10 +177,23 @@ static void t_CGDisplayAvailableModes(uint32_t *args, struct hres *r)
 	CFArrayRef a = CGDisplayAvailableModes(A(0));
 	if (!a) {
 		NSMutableArray *out = [NSMutableArray array];
+		CGDisplayModeRef cur = CGDisplayCopyDisplayMode(A(0));
+		size_t curW = cur ? CGDisplayModeGetWidth(cur) : 0;
+		size_t curH = cur ? CGDisplayModeGetHeight(cur) : 0;
+		int hasCur = 0;
 		CFArrayRef ms = CGDisplayCopyAllDisplayModes(A(0), NULL);
-		for (CFIndex i = 0; ms && i < CFArrayGetCount(ms); i++)
-			[out addObject:(id)mode_dict((CGDisplayModeRef)CFArrayGetValueAtIndex(ms, i))];
+		for (CFIndex i = 0; ms && i < CFArrayGetCount(ms); i++) {
+			CGDisplayModeRef m = (CGDisplayModeRef)CFArrayGetValueAtIndex(ms, i);
+			if (cur && CGDisplayModeGetWidth(m) == curW && CGDisplayModeGetHeight(m) == curH)
+				hasCur = 1;
+			[out addObject:(id)mode_dict(m)];
+		}
 		if (ms) CFRelease(ms);
+		if (cur) {
+			if (!hasCur && curW > 0 && curH > 0)
+				[out addObject:(id)mode_dict(cur)];
+			CGDisplayModeRelease(cur);
+		}
 		a = (CFArrayRef)CFBridgingRetain(out);
 	}
 	RET(hobj_wrap((void *)a));
@@ -224,6 +252,30 @@ static void t_CFArrayCreate(uint32_t *args, struct hres *r)
 	int32_t n = (int32_t)A(2);
 	const void **v = unwrap_list(A(1), n);
 	RET(hobj_wrap((void *)CFArrayCreate(NULL, v, n, cb_dict(A(3)))));
+	free(v);
+}
+struct cf_sort_ctx { g32 fn, ctx; };
+static CFComparisonResult cf_sort_tramp(const void *v1, const void *v2, void *p)
+{
+	struct cf_sort_ctx *c = p;
+	return (CFComparisonResult)(int32_t)gcall(c->fn, 3, hobj_wrap((void *)v1), hobj_wrap((void *)v2), c->ctx);
+}
+static void t_CFArraySortValues(uint32_t *args, struct hres *r)
+{
+	(void)r;
+	CFMutableArrayRef a = hobj_unwrap(A(0));
+	CFRange rng = CFRangeMake((int32_t)A(1), (int32_t)A(2));
+	struct cf_sort_ctx ctx = { A(3), A(4) };
+	if (a && ctx.fn && rng.length > 1) CFArraySortValues(a, rng, cf_sort_tramp, &ctx);
+}
+static void t_CFArrayReplaceValues(uint32_t *args, struct hres *r)
+{
+	(void)r;
+	CFMutableArrayRef a = hobj_unwrap(A(0));
+	CFRange rng = CFRangeMake((int32_t)A(1), (int32_t)A(2));
+	int32_t n = (int32_t)A(4);
+	const void **v = (A(3) && n > 0) ? unwrap_list(A(3), n) : NULL;
+	if (a) CFArrayReplaceValues(a, rng, v, n);
 	free(v);
 }
 static void t_CFDictionaryCreate(uint32_t *args, struct hres *r)
@@ -349,7 +401,8 @@ KEY(kCFProxyPortNumberKey) KEY(kCFProxyTypeAutoConfigurationURL) KEY(kCFProxyTyp
 KEY(kCFProxyTypeKey) KEY(kCFProxyTypeNone) KEY(kCFProxyUsernameKey)
 #define DKEY(sym) D("_" #sym, 4, init_##sym)
 
-static int w_CGLSetCurrentContext(CGLContextObj c) { if (c) gl_last_context = c; return CGLSetCurrentContext(c); }
+extern void m32_gl_invalidate_state_cache(void);
+static int w_CGLSetCurrentContext(CGLContextObj c) { if (c && c != gl_last_context) { gl_last_context = c; m32_gl_invalidate_state_cache(); } return CGLSetCurrentContext(c); }
 
 static struct hfn apple[] = {
 	// CoreFoundation
@@ -373,6 +426,7 @@ static struct hfn apple[] = {
 	D("_kCFBooleanTrue", 4, init_true), D("_kCFBooleanFalse", 4, init_false), D("_kCFNull", 4, init_null),
 	R("_CFDictionaryCreateMutable", t_CFDictionaryCreateMutable), R("_CFArrayCreateMutable", t_CFArrayCreateMutable),
 	R("_CFArrayCreate", t_CFArrayCreate), R("_CFDictionaryCreate", t_CFDictionaryCreate),
+	R("_CFArraySortValues", t_CFArraySortValues), R("_CFArrayReplaceValues", t_CFArrayReplaceValues),
 	G("_CFDictionarySetValue", CFDictionarySetValue, "v:ooo"), G("_CFDictionaryAddValue", CFDictionaryAddValue, "v:ooo"),
 	G("_CFDictionaryRemoveValue", CFDictionaryRemoveValue, "v:oo"),
 	G("_CFDictionaryGetCount", w_CFDictionaryGetCount, "i:o"),
@@ -497,7 +551,8 @@ static struct hfn apple[] = {
 	G("_CGLSetParameter", CGLSetParameter, "i:oup"),
 	G("_CGLGetParameter", CGLGetParameter, "i:oup"),
 	G("_CGLDescribeRenderer", CGLDescribeRenderer, "i:oiup"),
-	G("_CGLFlushDrawable", CGLFlushDrawable, "i:o"),
+	G("_CGLErrorString", CGLErrorString, "S:i"),
+	G("_CGLFlushDrawable", w_CGLFlushDrawable, "i:o"),
 	G("_CGLLockContext", CGLLockContext, "i:o"),
 	G("_CGLUnlockContext", CGLUnlockContext, "i:o"),
 };

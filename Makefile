@@ -1,12 +1,12 @@
 # Host: x86_64 (runs under Rosetta), pinned above 4 GB so the guest owns the low 4 GB.
 CC = clang
-CFLAGS = -arch x86_64 -O1 -g -Wall -Wextra -Wno-unused-parameter -Wno-deprecated-declarations \
+CFLAGS = -arch x86_64 -O3 -g -Wall -Wextra -Wno-unused-parameter -Wno-deprecated-declarations \
          -DGL_SILENCE_DEPRECATION -Wno-missing-field-initializers
 LDFLAGS = -arch x86_64 -liconv -lz -framework Foundation -framework AppKit -framework Carbon \
-          -framework IOKit -framework OpenGL -framework ApplicationServices -framework ImageIO -framework CFNetwork -framework SystemConfiguration -framework CoreText -framework AudioToolbox -framework CoreAudio -framework OpenAL -framework CoreVideo -framework UniformTypeIdentifiers -framework Carbon -framework Security -framework QuartzCore -framework CoreMIDI -framework AudioUnit -Wl,-pagezero_size,0x1000 -Wl,-no_pie -Wl,-image_base,0x200000000 \
+          -framework IOKit -framework OpenGL -framework ApplicationServices -framework ImageIO -framework CFNetwork -framework SystemConfiguration -framework CoreText -framework AudioToolbox -framework CoreAudio -framework OpenAL -framework CoreVideo -framework UniformTypeIdentifiers -framework Carbon -framework Security -framework QuartzCore -framework CoreMIDI -framework AudioUnit -framework Metal -framework MetalFX -framework IOSurface -Wl,-pagezero_size,0x1000 -Wl,-no_pie -Wl,-image_base,0x200000000 \
           -Wl,-segaddr,__RESERVE,0x1000 -Wl,-segprot,__RESERVE,rwx,---
 SRC = src/main.c src/lowmem.c src/cpu.c src/thunks.c src/libc.c src/format.c \
-      src/pthread.c src/cxx.c src/libc2.c src/objc.m src/apple.m src/apple2.m src/legacy.m src/cg_thunks.c src/cf_thunks.c src/carbon_thunks.c src/patches.c src/srcfont.m src/quickdraw.m src/launcher.m src/gl_thunks.c src/gl_special.c src/libc3.c src/ats.m src/steam.c src/steam_ifaces.c src/zlib.c src/audio.c src/sndmgr.c src/openal.c src/macho.c $(wildcard patches/*.c) src/tramp.s src/invoke.s src/reserve.s
+      src/pthread.c src/cxx.c src/libc2.c src/objc.m src/apple.m src/apple2.m src/legacy.m src/cg_thunks.c src/cf_thunks.c src/carbon_thunks.c src/patches.c src/srcfont.m src/quickdraw.m src/launcher.m src/gl_thunks.c src/gl_special.c src/libc3.c src/ats.m src/steam.c src/steam_ifaces.c src/zlib.c src/audio.c src/sndmgr.c src/openal.c src/macho.c src/metal_present.m $(wildcard patches/*.c) src/tramp.s src/invoke.s src/reserve.s
 OBJ = $(patsubst patches/%,build/patches/%.o,$(patsubst src/%,build/%.o,$(SRC)))
 
 all: mac32 guest app
@@ -52,7 +52,7 @@ app: mac32 guest
 	  '<key>CFBundleName</key><string>mac32</string>' \
 	  '<key>CFBundleExecutable</key><string>mac32</string>' \
 	  '<key>CFBundlePackageType</key><string>APPL</string>' \
-	  '<key>NSHighResolutionCapable</key><false/>' \
+	  '<key>NSHighResolutionCapable</key><true/>' \
 	  '<key>CFBundleDisplayName</key><string>mac32</string>' \
 	  '<key>CFBundleShortVersionString</key><string>$(VERSION)</string>' \
 	  '<key>CFBundleVersion</key><string>$(VERSION)</string>' \
