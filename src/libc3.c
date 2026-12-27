@@ -577,8 +577,50 @@ static void t_posix_memalign(uint32_t *args, struct hres *r)
 	*(g32 *)G2H(A(0)) = p;
 	RET(p ? 0 : 12);	// ENOMEM
 }
-// __cxa_demangle: not provided; status -2 makes callers print the mangled name
-static void t_cxa_demangle(uint32_t *args, struct hres *r) { if (A(3)) *(int32_t *)G2H(A(3)) = -2; RET(0); }
+// __cxa_demangle: delegate to host libc++abi, returning a guest-heap buffer
+#include <dlfcn.h>
+static void t_cxa_demangle(uint32_t *args, struct hres *r)
+{
+	typedef char *(*demangle_fn)(const char *, char *, size_t *, int *);
+	static demangle_fn fn;
+	if (!fn) fn = (demangle_fn)dlsym(RTLD_DEFAULT, "__cxa_demangle");
+	const char *mangled = A(0) ? (const char *)G2H(A(0)) : NULL;
+	g32 gbuf = A(1);
+	uint32_t *glen = A(2) ? (uint32_t *)G2H(A(2)) : NULL;
+	int32_t *gstatus = A(3) ? (int32_t *)G2H(A(3)) : NULL;
+	if (!fn || !mangled || (gbuf && !glen)) {
+		if (gstatus) *gstatus = -3;
+		RET(0);
+		return;
+	}
+	int st = 0;
+	size_t hlen = 0;
+	char *hres = fn(mangled, NULL, &hlen, &st);
+	if (gstatus) *gstatus = st;
+	if (!hres || st != 0) {
+		free(hres);
+		RET(0);
+		return;
+	}
+	uint32_t need = (uint32_t)strlen(hres) + 1;
+	g32 out = gbuf;
+	if (!out) {
+		out = gmalloc(need);
+		if (glen) *glen = need;
+	} else if (*glen < need) {
+		out = grealloc(out, need);
+		*glen = need;
+	}
+	if (!out) {
+		if (gstatus) *gstatus = -1;
+		free(hres);
+		RET(0);
+		return;
+	}
+	memcpy(G2H(out), hres, need);
+	free(hres);
+	RET(out);
+}
 
 // ---- Multiprocessing Services semaphores --------------------------------------------
 #include <dispatch/dispatch.h>

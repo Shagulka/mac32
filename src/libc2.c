@@ -184,15 +184,34 @@ static void t_execve(uint32_t *args, struct hres *r)
 	RET(execve(G2H(A(0)), v, e));
 	free(v); free(e);
 }
-static void t_popen(uint32_t *args, struct hres *r) { RET(gfile_new(popen(G2H(A(0)), G2H(A(1))))); }
+static int w_system(const char *cmd)
+{
+	// Dead legacy telemetry ping blocks scene loads for ~10s per call
+	if (cmd && strstr(cmd, "ping") && strstr(cmd, "telltalegames.com")) return 256;
+	return system(cmd);
+}
+static void t_popen(uint32_t *args, struct hres *r)
+{
+	const char *cmd = G2H(A(0));
+	const char *mode = G2H(A(1));
+	if (cmd && strstr(cmd, "ping") && strstr(cmd, "telltalegames.com")) {
+		RET(gfile_new(popen("false", mode)));
+		return;
+	}
+	RET(gfile_new(popen(cmd, mode)));
+}
 static void t_pclose(uint32_t *args, struct hres *r) { RET(pclose(gfile_host(A(0)))); }
 static int w_wait(uint32_t st) { int s = 0; int rc = wait(&s); if (st) *(int32_t *)G2H(st) = s; return rc; }
 static int w_waitpid(int pid, uint32_t st, int opt) { int s = 0; int rc = waitpid(pid, &s, opt); if (st) *(int32_t *)G2H(st) = s; return rc; }
 
 // opendir/readdir: DIR is a host object; struct dirent (old i386, 32-bit ino):
 // d_ino u32, d_reclen u16, d_type u8, d_namlen u8, d_name[256]  = 264 bytes
+// dir slot index is stored at +1052 so both 32-bit dirent (264 bytes) and
+// $INODE64 dirent (21 + 1024 bytes) fit safely before it.
+#define DIR_SLOT_OFF 1052
 static void t_opendir(uint32_t *args, struct hres *r);
 static void t_readdir(uint32_t *args, struct hres *r);
+static void t_readdir64(uint32_t *args, struct hres *r);
 static void t_closedir(uint32_t *args, struct hres *r);
 static DIR *dirs[1024];
 static void t_opendir(uint32_t *args, struct hres *r)
@@ -202,8 +221,8 @@ static void t_opendir(uint32_t *args, struct hres *r)
 	for (int i = 1; i < 1024; i++)
 		if (!dirs[i]) {
 			dirs[i] = d;
-			g32 g = gcalloc(1, 264 + 8);
-			*(uint32_t *)G2H(g + 264) = (uint32_t)i;
+			g32 g = gcalloc(1, DIR_SLOT_OFF + 4);
+			*(uint32_t *)G2H(g + DIR_SLOT_OFF) = (uint32_t)i;
 			RET(g);
 			return;
 		}
@@ -212,7 +231,7 @@ static void t_opendir(uint32_t *args, struct hres *r)
 }
 static void t_readdir(uint32_t *args, struct hres *r)
 {
-	DIR *d = dirs[*(uint32_t *)G2H(A(0) + 264)];
+	DIR *d = dirs[*(uint32_t *)G2H(A(0) + DIR_SLOT_OFF)];
 	struct dirent *e = readdir(d);
 	if (!e) { RET(0); return; }
 	uint8_t *g = G2H(A(0));
@@ -224,9 +243,27 @@ static void t_readdir(uint32_t *args, struct hres *r)
 	g[8 + g[7]] = 0;
 	RET(A(0));
 }
+static void t_readdir64(uint32_t *args, struct hres *r)
+{
+	DIR *d = dirs[*(uint32_t *)G2H(A(0) + DIR_SLOT_OFF)];
+	struct dirent *e = readdir(d);
+	if (!e) { RET(0); return; }
+	uint8_t *g = G2H(A(0));
+	uint64_t ino = e->d_ino, off = e->d_seekoff;
+	uint16_t nl = e->d_namlen > 1023 ? 1023 : (uint16_t)e->d_namlen;
+	uint16_t rl = (uint16_t)((21 + nl + 1 + 7) & ~7u);
+	memcpy(g + 0, &ino, 8);
+	memcpy(g + 8, &off, 8);
+	memcpy(g + 16, &rl, 2);
+	memcpy(g + 18, &nl, 2);
+	g[20] = e->d_type;
+	memcpy(g + 21, e->d_name, nl);
+	g[21 + nl] = 0;
+	RET(A(0));
+}
 static void t_closedir(uint32_t *args, struct hres *r)
 {
-	uint32_t i = *(uint32_t *)G2H(A(0) + 264);
+	uint32_t i = *(uint32_t *)G2H(A(0) + DIR_SLOT_OFF);
 	int rc = closedir(dirs[i]);
 	dirs[i] = NULL;
 	gfree(A(0));
@@ -371,7 +408,7 @@ static void t_assert_rtn(uint32_t *args, struct hres *r)
 
 static void t_readdir_r(uint32_t *args, struct hres *r)	// (dir, entry, result *)
 {
-	DIR *d = dirs[*(uint32_t *)G2H(A(0) + 264)];
+	DIR *d = dirs[*(uint32_t *)G2H(A(0) + DIR_SLOT_OFF)];
 	struct dirent *e = readdir(d);
 	if (!e) { *(g32 *)G2H(A(2)) = 0; RET(0); return; }
 	uint8_t *g = G2H(A(1));
@@ -384,7 +421,7 @@ static void t_readdir_r(uint32_t *args, struct hres *r)	// (dir, entry, result *
 	*(g32 *)G2H(A(2)) = A(1);
 	RET(0);
 }
-static void t_rewinddir(uint32_t *args, struct hres *r) { (void)r; rewinddir(dirs[*(uint32_t *)G2H(A(0) + 264)]); }
+static void t_rewinddir(uint32_t *args, struct hres *r) { (void)r; rewinddir(dirs[*(uint32_t *)G2H(A(0) + DIR_SLOT_OFF)]); }
 
 g32 mac32_tlv_addr(g32 desc);	// macho.c
 
@@ -415,6 +452,18 @@ static int w_TIAssignIf64(int64_t *p, int64_t v, int64_t cmp)
 	return __atomic_compare_exchange_n(p, &cmp, v, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
 }
 
+static void r_acosf(uint32_t *a, struct hres *r) { float x; memcpy(&x, &a[0], 4); r->st0 = acosf(x); r->flags |= F_ST0; }
+static void r_asinf(uint32_t *a, struct hres *r) { float x; memcpy(&x, &a[0], 4); r->st0 = asinf(x); r->flags |= F_ST0; }
+static void r_tanf(uint32_t *a, struct hres *r) { float x; memcpy(&x, &a[0], 4); r->st0 = tanf(x); r->flags |= F_ST0; }
+static void r_atanf(uint32_t *a, struct hres *r) { float x; memcpy(&x, &a[0], 4); r->st0 = atanf(x); r->flags |= F_ST0; }
+static void r_atan2f(uint32_t *a, struct hres *r) { float y, x; memcpy(&y, &a[0], 4); memcpy(&x, &a[1], 4); r->st0 = atan2f(y, x); r->flags |= F_ST0; }
+static void r_powf(uint32_t *a, struct hres *r) { float x, y; memcpy(&x, &a[0], 4); memcpy(&y, &a[1], 4); r->st0 = powf(x, y); r->flags |= F_ST0; }
+static void r_pow(uint32_t *a, struct hres *r) { double x, y; memcpy(&x, &a[0], 8); memcpy(&y, &a[2], 8); r->st0 = pow(x, y); r->flags |= F_ST0; }
+static void r_expf(uint32_t *a, struct hres *r) { float x; memcpy(&x, &a[0], 4); r->st0 = expf(x); r->flags |= F_ST0; }
+static void r_logf(uint32_t *a, struct hres *r) { float x; memcpy(&x, &a[0], 4); r->st0 = logf(x); r->flags |= F_ST0; }
+static void r_floorf(uint32_t *a, struct hres *r) { float x; memcpy(&x, &a[0], 4); r->st0 = floorf(x); r->flags |= F_ST0; }
+static void r_ceilf(uint32_t *a, struct hres *r) { float x; memcpy(&x, &a[0], 4); r->st0 = ceilf(x); r->flags |= F_ST0; }
+
 static struct hfn libc2[] = {
 	R("_sscanf", t_sscanf), R("_vsscanf", t_vsscanf), R("_fscanf", t_fscanf),
 	R("_stat", t_stat), R("_lstat", t_lstat), R("_fstat", t_fstat),
@@ -431,10 +480,11 @@ static struct hfn libc2[] = {
 	G("_umask", umask, "i:i"), G("_symlink", symlink, "i:pp"), G("_readlink", readlink, "i:ppu"),
 	R("_getcwd", t_getcwd), R("_realpath", t_realpath),
 	R("_opendir", t_opendir), R("_readdir", t_readdir), R("_readdir_r", t_readdir_r), R("_rewinddir", t_rewinddir), R("_rewinddir$UNIX2003", t_rewinddir), R("_closedir", t_closedir),
-	R("_opendir$INODE64", t_opendir), R("_closedir$INODE64", t_closedir),
+	R("_opendir$INODE64", t_opendir), R("_opendir$INODE64$UNIX2003", t_opendir),
+	R("_readdir$INODE64", t_readdir64), R("_closedir$INODE64", t_closedir),
 	G("_fork", fork, "i:"), G("_getppid", getppid, "i:"), G("_setsid", setsid, "i:"),
 	R("_execvp", t_execvp), R("_execv", t_execv), R("_execve", t_execve),
-	G("_system", system, "i:p"), R("_popen", t_popen), R("_pclose", t_pclose),
+	G("_system", w_system, "i:p"), R("_popen", t_popen), R("_pclose", t_pclose),
 	G("_wait", w_wait, "i:p"), G("_waitpid", w_waitpid, "i:ipi"),
 	R("_iconv_open", t_iconv_open), R("_iconv_close", t_iconv_close), R("_iconv", t_iconv),
 	R("_libiconv_open", t_iconv_open), R("_libiconv_close", t_iconv_close), R("_libiconv", t_iconv),
@@ -486,16 +536,17 @@ static struct hfn libc2[] = {
 	// math
 	G("_sin", sin, "d:d"), G("_cos", cos, "d:d"), G("_tan", tan, "d:d"), G("_asin", asin, "d:d"),
 	G("_acos", acos, "d:d"), G("_atan", atan, "d:d"), G("_atan2", atan2, "d:dd"), G("_sqrt", sqrt, "d:d"),
-	G("_pow", pow, "d:dd"), G("_exp", exp, "d:d"), G("_log", log, "d:d"), G("_log10", log10, "d:d"),
+	R("_pow", r_pow), G("_exp", exp, "d:d"), G("_log", log, "d:d"), G("_log10", log10, "d:d"),
 	G("_log2", log2, "d:d"), G("_floor", floor, "d:d"), G("_ceil", ceil, "d:d"), G("_fmod", fmod, "d:dd"),
 	G("_fabs", fabs, "d:d"), G("_round", round, "d:d"), G("_trunc", trunc, "d:d"), G("_hypot", hypot, "d:dd"),
 	G("_exp2", exp2, "d:d"), G("_sinh", sinh, "d:d"), G("_cosh", cosh, "d:d"), G("_tanh", tanh, "d:d"),
 	G("_ldexp", w_ldexp, "d:di"), G("_frexp", w_frexp, "d:dp"), G("_modf", w_modf, "d:dp"),
-	G("_sinf", sinf, "f:f"), G("_cosf", cosf, "f:f"), G("_tanf", tanf, "f:f"), G("_asinf", asinf, "f:f"),
-	G("_acosf", acosf, "f:f"), G("_atanf", atanf, "f:f"), G("_atan2f", atan2f, "f:ff"), G("_sqrtf", sqrtf, "f:f"),
-	G("_powf", powf, "f:ff"), G("_expf", expf, "f:f"), G("_logf", logf, "f:f"), G("_log10f", log10f, "f:f"),
-	G("_floorf", floorf, "f:f"), G("_ceilf", ceilf, "f:f"), G("_fmodf", fmodf, "f:ff"), G("_fabsf", fabsf, "f:f"),
+	G("_sinf", sinf, "f:f"), G("_cosf", cosf, "f:f"), R("_tanf", r_tanf), R("_asinf", r_asinf),
+	R("_acosf", r_acosf), R("_atanf", r_atanf), R("_atan2f", r_atan2f), G("_sqrtf", sqrtf, "f:f"),
+	R("_powf", r_powf), R("_expf", r_expf), R("_logf", r_logf), G("_log10f", log10f, "f:f"),
+	R("_floorf", r_floorf), R("_ceilf", r_ceilf), G("_fmodf", fmodf, "f:ff"), G("_fabsf", fabsf, "f:f"),
 	G("_roundf", roundf, "f:f"), G("_modff", w_modff, "f:fp"), G("_exp2f", exp2f, "f:f"), G("_log2f", log2f, "f:f"),
+	G("_sinhf", sinhf, "f:f"), G("_coshf", coshf, "f:f"),
 	G("_lround", lround, "i:d"), G("_lroundf", lroundf, "i:f"), G("_llround", llround, "l:d"),
 	G("_abs", w_abs, "i:i"), G("_labs", w_labs, "i:i"),
 	G("___sincos", w_sincos, "v:dpp"), G("___sincosf", w_sincosf, "v:fpp"),

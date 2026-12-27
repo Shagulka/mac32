@@ -47,12 +47,35 @@ static void hadd(struct hfn *f)
 	hash[h] = f;
 }
 
+static uint8_t is_batch_ok_name(const char *name)
+{
+	return !strcmp(name, "_glDrawRangeElements") ||
+	       !strcmp(name, "_glUniformMatrix4fv") || !strcmp(name, "_glUniformMatrix4fvARB") ||
+	       !strcmp(name, "_glUniform4fv") || !strcmp(name, "_glUniform4fvARB");
+}
+
 void thunk_register(struct hfn *list, size_t n)
 {
 	for (size_t i = 0; i < n; i++) {
 		if (hfind(list[i].name)) die("duplicate host symbol %s", list[i].name);
 		list[i].gl = !strncmp(list[i].name, "_gl", 3);
+		list[i].batch_ok = list[i].gl ? is_batch_ok_name(list[i].name) : 0;
 		hadd(&list[i]);
+	}
+}
+void thunk_override(struct hfn *f)
+{
+	struct hfn *old = hfind(f->name);
+	f->gl = !strncmp(f->name, "_gl", 3);
+	f->batch_ok = f->gl ? is_batch_ok_name(f->name) : 0;
+	if (old) {
+		old->kind = f->kind;
+		old->fn = f->fn;
+		old->sig = f->sig;
+		old->ctx = f->ctx;
+		old->batch_ok = f->batch_ok;
+	} else {
+		hadd(f);
 	}
 }
 
@@ -75,6 +98,12 @@ static g32 bind_entry(struct hfn *f)
 
 g32 host_lookup(const char *name)
 {
+	extern int trace_calls;
+	extern g32 cpu_guest_fast(const char *name);
+	if (!trace_calls) {
+		g32 fast = cpu_guest_fast(name);
+		if (fast) return fast;
+	}
 	os_unfair_lock_lock(&tlock);
 	struct hfn *f = hfind(name);
 	if (!f) {
@@ -294,19 +323,30 @@ void print_recent_calls(void)
 // make it current on one thread and draw from another. Stand in with the
 // context the program last made current.
 void *gl_last_context;
+static __thread int gl_thread_has_ctx;
 static void gl_adopt_context(const char *name)
 {
 	static int said;
 	if (!said++) LOG("%s with no current OpenGL context: using the last one made current\n", name);
 	CGLSetCurrentContext(gl_last_context);
+	gl_thread_has_ctx = 1;
 }
+
+extern int m32_gl_batch_pending;
+extern void m32_gl_flush_batch(void);
 
 void hostcall_dispatch(uint32_t idx, uint32_t *args, struct hres *r)
 {
 	struct hfn *h = table[idx];
-	if (h->gl && gl_last_context && !CGLGetCurrentContext()) gl_adopt_context(h->name);
-	ring[ring_n++ % RING] = idx;
-	if (trace_calls && trace_match(h->name)) fprintf(stderr, "[call] %s\n", h->name);
+	if (__builtin_expect(h->gl && !gl_thread_has_ctx && gl_last_context, 0)) {
+		if (CGLGetCurrentContext()) gl_thread_has_ctx = 1;
+		else gl_adopt_context(h->name);
+	}
+	if (__builtin_expect(m32_gl_batch_pending && h->gl && !h->batch_ok, 0)) {
+		m32_gl_flush_batch();
+	}
+	ring[ring_n++ & (RING - 1)] = idx;
+	if (__builtin_expect(trace_calls, 0) && trace_match(h->name)) fprintf(stderr, "[call] %s\n", h->name);
 	switch (h->kind) {
 	case 'G': call_generic(h, args, r); break;
 	case 'R': ((rawfn)h->fn)(args, r); break;

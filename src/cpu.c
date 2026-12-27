@@ -14,10 +14,38 @@
 
 extern char t_start[], t_end[], t_call32[], t_hostcall32[];
 extern char t_cs32[], t_tsd_off[], t_dispatch[];
+extern char g32_tolower[], g32_toupper[], g32_memcmp[], g32_memcpy[], g32_memset[], g32_memmove[];
+extern char g32_strlen[], g32_strcmp[], g32_strncmp[], g32_strchr[], g32_strcpy[], g32_fpclassifyf[];
+extern char g32_sinf[], g32_cosf[], g32_sqrtf[], g32_fabsf[], g32_floorf[], g32_ceilf[], g32_atan2f[];
 
 static g32 tramp;			// low copy of t_start..t_end
 #define TADDR(sym) (tramp + (g32)((sym) - t_start))
 static uint64_t (*call32)(g32 eip, g32 esp, double *st0);
+
+g32 cpu_guest_fast(const char *name)
+{
+	if (!tramp || !name) return 0;
+	if (!strcmp(name, "___tolower") || !strcmp(name, "_tolower")) return TADDR(g32_tolower);
+	if (!strcmp(name, "___toupper") || !strcmp(name, "_toupper")) return TADDR(g32_toupper);
+	if (!strcmp(name, "_memcmp")) return TADDR(g32_memcmp);
+	if (!strcmp(name, "_memcpy")) return TADDR(g32_memcpy);
+	if (!strcmp(name, "_memmove")) return TADDR(g32_memmove);
+	if (!strcmp(name, "_memset")) return TADDR(g32_memset);
+	if (!strcmp(name, "_strlen")) return TADDR(g32_strlen);
+	if (!strcmp(name, "_strcmp")) return TADDR(g32_strcmp);
+	if (!strcmp(name, "_strncmp")) return TADDR(g32_strncmp);
+	if (!strcmp(name, "_strchr")) return TADDR(g32_strchr);
+	if (!strcmp(name, "_strcpy")) return TADDR(g32_strcpy);
+	if (!strcmp(name, "___fpclassifyf")) return TADDR(g32_fpclassifyf);
+	if (!strcmp(name, "_sinf")) return TADDR(g32_sinf);
+	if (!strcmp(name, "_cosf")) return TADDR(g32_cosf);
+	if (!strcmp(name, "_sqrtf")) return TADDR(g32_sqrtf);
+	if (!strcmp(name, "_fabsf")) return TADDR(g32_fabsf);
+	if (!strcmp(name, "_floorf")) return TADDR(g32_floorf);
+	if (!strcmp(name, "_ceilf")) return TADDR(g32_ceilf);
+	if (!strcmp(name, "_atan2f")) return TADDR(g32_atan2f);
+	return 0;
+}
 
 static g32 stubs;			// 10-byte "push idx; jmp hostcall" stubs
 #define STUB_SIZE 10
