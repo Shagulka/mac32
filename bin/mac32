@@ -6,8 +6,9 @@
 #   mac32 check [--all] <app>              will it run? what is missing?
 #   mac32 scan [folders...]                find 32-bit apps on this Mac
 #   mac32 config <app> [show | set k=v | unset k | edit]
+#                                          k is args, cwd or env; unset env clears every env line
 #   mac32 wrap <app> [--name N]            make a double-clickable launcher
-#   mac32 logs [app]                       follow a program's log
+#   mac32 logs [app | path]                follow a program's log
 #   mac32 selftest                         check mac32 itself
 
 # follow symlinks (make install links this script into a bin folder)
@@ -32,7 +33,7 @@ die() { echo "mac32: $*" >&2; exit 1; }
 need_engine() { [ -n "$engine" ] || die "cannot find the mac32 engine (build it with make, or set MAC32_ENGINE)"; }
 
 usage() {
-	sed -n '4,11p' "$here/$(basename "$src")" | sed 's/^# \{0,1\}//'
+	sed -n '5,12p' "$here/$(basename "$src")" | sed 's/^# \{0,1\}//'
 	exit "${1:-0}"
 }
 
@@ -42,9 +43,15 @@ plist_get() { /usr/libexec/PlistBuddy -c "Print :$2" "$1/Contents/Info.plist" 2>
 resolve() {
 	t=$1
 	kind= path= exe= key= name=
+	# a Steam game folder given by path: use its name
+	if [ -d "$t" ] && [ ! -f "$t/Contents/Info.plist" ] &&
+		[ "$(cd "$t" && pwd)" = "$steam/steamapps/common/$(basename "$t")" ]; then
+		t=$(basename "$t")
+	fi
 	if [ -d "$t" ] && [ -f "$t/Contents/Info.plist" ]; then
 		kind=app; path="$(cd "$t" && pwd)"
-		exe="$path/Contents/MacOS/$(plist_get "$path" CFBundleExecutable)"
+		exe=$(plist_get "$path" CFBundleExecutable)
+		[ -n "$exe" ] && exe="$path/Contents/MacOS/$exe"
 		key=$(plist_get "$path" CFBundleIdentifier); name=$(basename "$path" .app)
 	elif [ -f "$t" ]; then
 		kind=exe; path="$(cd "$(dirname "$t")" && pwd)/$(basename "$t")"; exe=$path
@@ -75,6 +82,11 @@ resolve() {
 }
 
 archs() { lipo -archs "$1" 2>/dev/null; }
+# an app whose Info.plist names no executable (or a missing one) cannot be inspected
+need_exe() {
+	[ -n "$exe" ] || die "$name has no CFBundleExecutable in its Info.plist"
+	[ -f "$exe" ] || die "$name: its executable $exe is missing"
+}
 
 # ---- per-app settings: one "name=value" per line ----------------------------------
 #   args=<extra arguments>   cwd=<folder>   env=<NAME=VALUE> (any number)
@@ -87,9 +99,9 @@ cmd_run() {
 	local log= verbose= trace=
 	while [ $# -gt 0 ]; do
 		case $1 in
-		--log) log=$2; shift 2 ;;
+		--log) [ $# -ge 2 ] || die "run: --log needs a value"; log=$2; shift 2 ;;
 		-v|--verbose) verbose=-v; shift ;;
-		--trace) trace=$2; shift 2 ;;
+		--trace) [ $# -ge 2 ] || die "run: --trace needs a value"; trace=$2; shift 2 ;;
 		--) shift; break ;;
 		-*) die "run: unknown option $1" ;;
 		*) break ;;
@@ -98,6 +110,7 @@ cmd_run() {
 	[ $# -ge 1 ] || die "run: what should I run?"
 	need_engine
 	resolve "$1"; shift
+	need_exe
 	case " $(archs "$exe") " in
 	*" i386 "*) ;;
 	*) die "$name is not a 32-bit Intel program ($(archs "$exe")); it does not need mac32" ;;
@@ -153,6 +166,7 @@ cmd_run() {
 	cmdline+=("$@")
 
 	[ -n "$log" ] || log="$logdir/mac32-$name.log"
+	case $log in -|/*) ;; *) log="$PWD/$log" ;; esac	# before the cd below
 	cd "$cwd" || die "cannot enter $cwd"
 	if [ "$log" = - ]; then
 		exec "${cmdline[@]}"
@@ -168,6 +182,7 @@ cmd_check() {
 	[ $# -ge 1 ] || die "check: which app?"
 	need_engine
 	resolve "$1"
+	need_exe
 	local a
 	a=$(archs "$exe")
 	echo "$name: $exe"
@@ -182,7 +197,8 @@ cmd_check() {
 	[ $kind = steam ] && for d in bin/osx32 bin .; do [ -e "$path/$d/libtier0.dylib" ] && { lib=(-L "$path/$d"); break; }; done
 	[ $kind = app ] && lib=(-L "$path/Contents/Frameworks" -L "$dir")
 	local out missing
-	out=$("$engine" -v "${lib[@]}" --deps "$exe" 2>&1)
+	local rc=0
+	out=$("$engine" -v "${lib[@]}" --deps "$exe" 2>&1) || rc=$?
 	missing=$(printf '%s\n' "$out" | sed -n 's/^\[mac32\] unresolved \(_[^ ]*\) .*/\1/p' | sort -u)
 	local n
 	n=$(printf '%s' "$missing" | grep -c .)
@@ -195,6 +211,7 @@ cmd_check() {
 		[ "$n" -gt $all ] && echo "    ... and $((n - all)) more (mac32 check --all shows them)"
 	fi
 	echo "  libraries it opens later (plugins) are not checked; run it to find out"
+	[ $rc = 0 ] || { echo "  mac32 stopped while loading it (status $rc), so this list may be short"; return 1; }
 }
 
 # ---- scan ----------------------------------------------------------------------------------
@@ -230,12 +247,16 @@ cmd_config() {
 	show) echo "# $f"; [ -f "$f" ] && cat "$f" || echo "(no settings)" ;;
 	set)
 		[ $# -ge 2 ] || die "config set name=value"
+		case $2 in *=*) ;; *) die "config set: '$2' needs a value, as name=value" ;; esac
 		local k=${2%%=*}
 		case $k in args|cwd|env) ;; *) die "settings: args, cwd, env" ;; esac
+		[ "$k" = env ] && case ${2#env=} in *=*) ;; *) die "config set: env needs env=NAME=VALUE" ;; esac
 		[ "$k" != env ] && [ -f "$f" ] && sed -i '' "/^$k=/d" "$f"
 		echo "$2" >> "$f"; cat "$f" ;;
 	unset)
-		[ -f "$f" ] && sed -i '' "/^${2:-x}=/d" "$f"; [ -f "$f" ] && cat "$f" ;;
+		[ $# -ge 2 ] || die "config unset: which setting? (args, cwd or env; env clears every env line)"
+		case $2 in args|cwd|env) ;; *) die "settings: args, cwd, env" ;; esac
+		[ -f "$f" ] && sed -i '' "/^$2=/d" "$f"; [ -f "$f" ] && cat "$f" ;;
 	edit) "${EDITOR:-nano}" "$f" ;;
 	*) die "config: show, set, unset or edit" ;;
 	esac
@@ -244,9 +265,13 @@ cmd_config() {
 # ---- wrap: a launcher app in ~/Applications/mac32 ------------------------------------------------
 cmd_wrap() {
 	[ $# -ge 1 ] || die "wrap: which app?"
+	need_engine
 	resolve "$1"; shift
 	local label=$name
-	[ "${1:-}" = --name ] && label=$2
+	if [ "${1:-}" = --name ]; then
+		[ -n "${2:-}" ] || die "wrap: --name needs a value"
+		label=$2
+	fi
 	local cli
 	cli="$here/$(basename "$src")"
 	local w="$HOME/Applications/mac32/$label.app"
@@ -287,7 +312,14 @@ EOF
 # ---- logs, selftest ---------------------------------------------------------------------------------
 cmd_logs() {
 	local f
-	if [ $# -ge 1 ]; then f="$logdir/mac32-$1.log"
+	if [ $# -ge 1 ]; then
+		f="$logdir/mac32-$1.log"
+		# not a log name: take it as a path and use the name `run` logs under
+		if [ ! -f "$f" ]; then
+			case $1 in */*) resolve "$1"; f="$logdir/mac32-$name.log" ;;
+			*) [ -e "$1" ] && { resolve "$1"; f="$logdir/mac32-$name.log"; } ;;
+			esac
+		fi
 	else f=$(ls -t "$logdir"/mac32-*.log 2>/dev/null | head -1); fi
 	[ -f "$f" ] || die "no log ${1:+for $1 }yet"
 	echo "== $f" >&2

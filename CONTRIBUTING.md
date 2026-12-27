@@ -10,7 +10,7 @@ Open an issue with:
 - the program's name, version, and where you got it (please only official
   downloads, and only programs and games you own);
 - `mac32 check --all <app>`;
-- the end of its log (`mac32 logs <app>`, or run it with `mac32 run -v`).
+- the end of its log (`mac32 logs <app or path>`, or run it with `mac32 run -v`).
 
 When a program calls a function mac32 does not have, it stops with
 `unimplemented function _Name` and a stack trace into the program. That name is
@@ -56,6 +56,9 @@ G("_AudioUnitSetParameter", w_AudioUnitSetParameter, "i:ouuufu"),
 | `N` | CFRange | CFRange |
 | `r` `O` `W` | CGRect pointer, object out-pointer, pointer to a `long` count | |
 | `S` | | C string, copied into the program's memory |
+| `Q` | `char **` out-pointer: the host writes its own string pointer, which is copied into the program's memory (up to 4 per call) | |
+| `F` | callback: not bridged, the host gets `NULL` (the call is logged if the program passed one) | |
+| `h` | | raw host pointer, left for a hand-written wrapper to convert |
 
 Pass a pointer as `p` only when the data it points to has the same layout in
 i386 and x86_64. A `long`, `size_t` or pointer inside a struct changes size, so
@@ -80,6 +83,22 @@ If an API simply cannot work on modern macOS, fail the way the API itself
 defines failure (an error code, `NULL`), with a comment saying why. Programs
 usually cope with that better than with a crash.
 
+## Tests
+
+`make test` runs `mac32 selftest` and then every program in `tests/`. Each one
+is a small 32-bit program that calls one API and checks the result; exit status
+0 is a pass. They need no game files and run in under a second each.
+
+When you add or fix a bridge, add a test for it: a `tests/<name>.c` file with a
+`main`. Declare the functions you call yourself, with their i386 types (the SDK
+headers no longer describe i386), and assert the i386 size of any struct you
+pass. `make -C tests run T=<name>` runs one test; its output is in
+`tests/build/<name>.log`.
+
+Test programs and the libraries in `guest/` are linked as 32-bit code, which the
+linker in Xcode 27 no longer does. Run `tools/get-ld64.sh` once: it builds
+Apple's older linker, and `make` uses it when Xcode's own cannot do the job.
+
 ## Game patches
 
 A bug in a game's own code, one that would stop it on any Mac, gets a patch in
@@ -89,7 +108,7 @@ the patch does.
 
 ## Before you send a change
 
-- `make` builds without warnings, and `mac32 selftest` passes.
+- `make` builds without warnings, and `make test` passes.
 - Programs that worked still work (Portal 2 is the long test, if you own it).
 - Write comments that say why, not what. The code uses tabs and C99/Objective-C.
 - Never commit game files, Apple files, or code from leaked sources.

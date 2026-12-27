@@ -128,16 +128,18 @@ footer p { margin: 0 0 8px; }
 	<table class="status">
 		<tr><td><span class="dot ok"></span>Portal 2</td><td>Plays start to finish: graphics, sound, Bink videos, mouse, keyboard, saves and Steam.</td></tr>
 		<tr><td><span class="dot ok"></span>Half-Life</td><td>Menu, New Game and maps work (25th anniversary build).</td></tr>
-		<tr><td><span class="dot part"></span>Portal, Half-Life 2</td><td>Menus and maps draw. Valve's 2024 build cannot make fonts, so mac32 patches that in memory.</td></tr>
-		<tr><td><span class="dot ok"></span>Counter-Strike 1.6</td><td>Plays online, on official VAC-secured servers too.</td></tr>
-		<tr><td><span class="dot part"></span>ScummVM 1.1.1</td><td>Runs classic adventure games.</td></tr>
+		<tr><td><span class="dot part"></span>Portal, Half-Life 2</td><td>Menus and maps load. Valve's 2024 build cannot make fonts, so mac32 patches that in memory. Sound and a full playthrough not tested.</td></tr>
+		<tr><td><span class="dot ok"></span>Counter-Strike 1.6</td><td>Plays online on official VAC-secured servers, and on servers you host yourself. Some menu background tiles draw as black stripes.</td></tr>
+		<tr><td><span class="dot no"></span>Counter-Strike: Source</td><td>Does not run. Valve's last Mac download mixes game code built for an older engine library with a newer one, so it cannot run on any Mac as downloaded. mac32 gets it as far as starting the game code.</td></tr>
+		<tr><td><span class="dot part"></span>ScummVM 1.1.1</td><td>Runs games: Beneath a Steel Sky plays its intro.</td></tr>
 		<tr><td><span class="dot part"></span>Tux Paint 0.9.21</td><td>Starts and draws its full interface.</td></tr>
-		<tr><td><span class="dot part"></span>DOSBox 0.74</td><td>Starts, draws the DOS prompt and starts its sound.</td></tr>
-		<tr><td><span class="dot part"></span>OpenTTD 1.1.5</td><td>Runs and draws the game.</td></tr>
-		<tr><td><span class="dot no"></span>VLC 1.1.12</td><td>Shows its main window; cannot open files yet.</td></tr>
-		<tr><td><span class="dot no"></span>Firefox 3.6</td><td>Starts, then stops at the first old Carbon call mac32 lacks.</td></tr>
+		<tr><td><span class="dot part"></span>DOSBox 0.74</td><td>Starts, draws the DOS prompt and starts its sound. Keyboard not tested yet.</td></tr>
+		<tr><td><span class="dot part"></span>OpenTTD 1.1.5</td><td>Runs and draws the game. Sound not tested yet.</td></tr>
+		<tr><td><span class="dot no"></span>Celestia 1.6.1</td><td>Loads its data and opens its window, then reports an error.</td></tr>
+		<tr><td><span class="dot no"></span>VLC 1.1.12</td><td>Loads all 268 plugins and shows its main window; cannot open files yet.</td></tr>
+		<tr><td><span class="dot no"></span>Firefox 3.6.28</td><td>Starts, then stops at the first old Carbon call mac32 lacks.</td></tr>
 	</table>
-	<p class="legend"><span><span class="dot ok"></span>works</span><span><span class="dot part"></span>runs, not fully tested</span><span><span class="dot no"></span>starts, not usable yet</span></p>
+	<p class="legend"><span><span class="dot ok"></span>works</span><span><span class="dot part"></span>runs, not fully tested</span><span><span class="dot no"></span>not usable yet</span></p>
 	<p>More apps are on the way. <code>mac32 check</code> tells you whether an app will run and which system calls it still needs.</p>
 
 	<div class="gallery">
@@ -160,7 +162,7 @@ footer p { margin: 0 0 8px; }
 		<div><b>macOS</b><span>the real 64-bit function answers</span></div>
 	</div>
 	<div class="points">
-		<div><h3>32-bit code</h3><p>Rosetta 2 still runs 32-bit x86 code in a 32-bit code segment. mac32 sets one up and switches in and out of it, which takes about 55 ns per call.</p></div>
+		<div><h3>32-bit code</h3><p>Rosetta 2 still runs 32-bit x86 code in a 32-bit code segment. mac32 sets one up and switches in and out of it, which takes about 65 ns per call.</p></div>
 		<div><h3>Memory</h3><p>32-bit code can only reach the first 4 GB. mac32 keeps that range for the app's code, heap and thread stacks.</p></div>
 		<div><h3>System calls</h3><p>Over 3,300 functions from libc, CoreFoundation, CoreGraphics, Carbon, OpenGL, OpenAL and Core Audio, with arguments converted between 32 and 64 bits.</p></div>
 		<div><h3>Objective-C and C++</h3><p>Classes an app defines become real 64-bit classes. Old GNU C++ strings and streams match GCC 4's layout, so code built in 2010 works with them.</p></div>
@@ -176,6 +178,7 @@ footer p { margin: 0 0 8px; }
 <pre><code>git clone https://github.com/Shagulka/mac32.git
 cd mac32
 tools/get-llvm.sh
+tools/get-ld64.sh
 make
 make install</code></pre>
 	<p>Then open <code>Mac32.app</code> and pick an app, or use the terminal:</p>

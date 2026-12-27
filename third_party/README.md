@@ -11,3 +11,8 @@
 - `guest/cxxrt/build.sh` builds LLVM's libunwind and libc++abi (llvmorg-17.0.6,
   Apache-2.0 WITH LLVM-exception) for i386 from a checkout you provide; no LLVM
   source is kept in this repository.
+
+- `tools/get-ld64.sh` builds Apple's ld64 957.1 (APSL-2.0) from a fixed commit of
+  cctools-port (https://github.com/tpoechtrager/cctools-port), only where Xcode's
+  linker cannot link i386. It is a build tool: no part of it is in this repository
+  or in Mac32.app.

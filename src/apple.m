@@ -16,7 +16,16 @@ static int w_CGLFlushDrawable(CGLContextObj c) { return m32_metal_present_cgl(c)
 
 // Boolean / OSErr results: the host leaves junk above the low byte/half
 static int w_CFBooleanGetValue(CFBooleanRef b) { return CFBooleanGetValue(b) ? 1 : 0; }
-static int w_Gestalt(uint32_t sel, int32_t *resp) { SInt32 v = 0; OSErr e = Gestalt(sel, &v); if (resp) *resp = v; return e; }
+static int w_Gestalt(uint32_t sel, int32_t *resp)
+{
+	// 64-bit macOS has no QuickTime; quicktime.m stands in for its Movie Toolbox
+	// (OpenTTD asks for 'qtim' before it plays music), so report a late 7.x version
+	if (sel == 'qtim') { if (resp) *resp = 0x07608000; return 0; }
+	SInt32 v = 0;
+	OSErr e = Gestalt(sel, &v);
+	if (resp) *resp = v;
+	return e;
+}
 // The launcher brings itself forward with the old Carbon call, which modern
 // macOS ignores; ask AppKit as well.
 static int w_SetFrontProcess(const ProcessSerialNumber *p)
@@ -40,12 +49,17 @@ static int w_CPSSetFrontProcess(void *psn)
 }
 static int w_TransformProcessType(const ProcessSerialNumber *p, uint32_t t)
 {
+	LOG("TransformProcessType: psn {%u, %u} type %u\n", p ? p->highLongOfPSN : 0, p ? p->lowLongOfPSN : 0, t);
 	// only the current process: become a foreground app through AppKit (objc.m)
 	if (t == kProcessTransformToForegroundApplication && p && !p->highLongOfPSN && p->lowLongOfPSN == kCurrentProcess) {
 		mac32_become_foreground();
 		return 0;
 	}
-	return TransformProcessType(p, t);
+	// anything else goes to the host; it answers paramErr (-50) for a PSN it
+	// does not know, so log that to tell this path from the one above
+	int rc = TransformProcessType(p, t);
+	LOG("TransformProcessType: host -> %d\n", rc);
+	return rc;
 }
 static int w_SetSystemUIMode(uint32_t m, uint32_t o) { return SetSystemUIMode(m, o); }
 // The launcher's mouseDown:/mouseUp: read the buttons here instead of from
@@ -401,8 +415,7 @@ KEY(kCFProxyPortNumberKey) KEY(kCFProxyTypeAutoConfigurationURL) KEY(kCFProxyTyp
 KEY(kCFProxyTypeKey) KEY(kCFProxyTypeNone) KEY(kCFProxyUsernameKey)
 #define DKEY(sym) D("_" #sym, 4, init_##sym)
 
-extern void m32_gl_invalidate_state_cache(void);
-static int w_CGLSetCurrentContext(CGLContextObj c) { if (c && c != gl_last_context) { gl_last_context = c; m32_gl_invalidate_state_cache(); } return CGLSetCurrentContext(c); }
+static int w_CGLSetCurrentContext(CGLContextObj c) { if (c) gl_note_context(c); return CGLSetCurrentContext(c); }
 
 static struct hfn apple[] = {
 	// CoreFoundation

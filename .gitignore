@@ -5,8 +5,10 @@
 /dist/
 /.deps/
 guest/*.dylib
+guest/cxxrt/*.dylib
 guest/cxxrt/obj/
 tools/winid
+tests/build/
 tools/probe/probe
 *.o
 *.dSYM/

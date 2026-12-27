@@ -1,0 +1,46 @@
+# Build mac32 and run its self-test on every push to master and every pull
+# request. Nothing is published; the Release workflow does that.
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-26
+    env:
+      LLVM: ${{ github.workspace }}/.deps/llvm-project
+      CCTOOLS: ${{ github.workspace }}/.deps/cctools-port
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Cache the LLVM sources
+        uses: actions/cache@v6
+        with:
+          path: .deps/llvm-project
+          key: llvm-17.0.6-runtimes-${{ hashFiles('tools/get-llvm.sh') }}
+
+      - name: Fetch the LLVM sources
+        run: tools/get-llvm.sh
+
+      - name: Build a linker for 32-bit code if Xcode's has lost it
+        run: tools/get-ld64.sh
+
+      - name: Build
+        run: make -j"$(sysctl -n hw.ncpu)"
+
+      # mac32 is x86_64 code; arm64 runners need Rosetta 2 to run it
+      - name: Install Rosetta 2
+        run: arch -x86_64 /usr/bin/true 2>/dev/null || softwareupdate --install-rosetta --agree-to-license
+
+      - name: Self-test
+        run: Mac32.app/Contents/Resources/mac32 selftest

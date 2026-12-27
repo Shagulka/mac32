@@ -16,7 +16,7 @@ labels: program report
 paste here
 ```
 
-**End of the log** (`mac32 logs <app>`, or run it with `mac32 run -v`):
+**End of the log** (`mac32 logs <app or path>`, or run it with `mac32 run -v`):
 ```
 paste the last 40 lines here
 ```

@@ -74,8 +74,8 @@ struct gclass {
 	int nim, ncm;
 	Class host;			// dynamic host subclass
 };
-static struct gclass *gclasses[256];
-static int ngclasses;
+static struct gclass **gclasses;	// grows by doubling
+static int ngclasses, capgclasses;
 static struct map gcls_by_addr;		// guest cls/meta struct -> gclass*
 static struct map gcls_by_host;		// host Class -> gclass*
 
@@ -131,6 +131,11 @@ static void register_class(g32 cls)
 	gc->host_super = G2H(U32(cls + C_SUPER));	// still a name at this point
 	read_methods(U32(cls + C_METHODS), &gc->im, &gc->nim);
 	read_methods(U32(gc->meta + C_METHODS), &gc->cm, &gc->ncm);
+	if (ngclasses == capgclasses) {
+		capgclasses = capgclasses ? capgclasses * 2 : 256;
+		gclasses = realloc(gclasses, (size_t)capgclasses * sizeof *gclasses);
+		if (!gclasses) die("out of memory for classes");
+	}
 	gclasses[ngclasses++] = gc;
 	map_put(&gcls_by_addr, cls, (uint64_t)(uintptr_t)gc);
 	map_put(&gcls_by_addr, gc->meta, (uint64_t)(uintptr_t)gc);
@@ -201,12 +206,14 @@ static g32 host_category_imp(id target, const char *sel)
 }
 
 int macho_section(struct image *img, const char *seg, const char *sect, g32 *addr, uint32_t *size);
+static void nsapp_adopt(Class target, int explicit);
 
 void objc_image_loaded(struct image *img)
 {
 	g32 a;
 	uint32_t sz;
 	pthread_mutex_lock(&lk);
+	int first_new = ngclasses;
 	if (!selmap) selmap = [NSMutableDictionary new];
 	if (macho_section(img, "__OBJC", "__message_refs", &a, &sz))
 		for (uint32_t i = 0; i < sz; i += 4) U32(a + i) = canon_sel(G2H(U32(a + i)), U32(a + i));
@@ -260,7 +267,23 @@ void objc_image_loaded(struct image *img)
 	// MAC32_CLSREFS_RO=1: make __cls_refs read-only, to catch whoever overwrites it
 	if (getenv("MAC32_CLSREFS_RO") && macho_section(img, "__OBJC", "__cls_refs", &a, &sz))
 		mprotect(G2H(a & ~0xfffu), ((a + sz + 0xfff) & ~0xfffu) - (a & ~0xfffu), PROT_READ);
+	// A program whose NSApplication subclass sits in a later dylib never sends
+	// +sharedApplication to it, so NSApp would stay plain. Done after the
+	// unlock: the swap may wait on the main thread.
+	// MAC32_NSAPP_GUESS=0 turns this swap off (read once)
+	static int nsapp_guess = -1;
+	if (nsapp_guess < 0) {
+		const char *e = getenv("MAC32_NSAPP_GUESS");
+		nsapp_guess = !(e && !strcmp(e, "0"));
+	}
+	Class apps[64];
+	int napps = 0;
+	if (nsapp_guess && NSApp && object_getClass(NSApp) == [NSApplication class])
+		for (int i = first_new; i < ngclasses && napps < 64; i++)
+			if (gclasses[i]->host && [gclasses[i]->host isSubclassOfClass:[NSApplication class]])
+				apps[napps++] = gclasses[i]->host;
 	pthread_mutex_unlock(&lk);
+	for (int i = 0; i < napps; i++) nsapp_adopt(apps[i], 0);
 }
 
 // ---- type encodings ---------------------------------------------------------
@@ -556,14 +579,53 @@ static int nsgl_attr_has_arg(uint32_t a)
 	}
 }
 
+// Give NSApp the class of a program's NSApplication subclass. Only a strict
+// subclass of NSApp's current class qualifies: that lets a deeper subclass
+// (NSValveApplication) replace one that registered first, and never moves NSApp
+// to a shallower class. One exception: explicit is a program's own
+// +sharedApplication on the class. It replaces a class that image loading only
+// guessed (SDL2's SDLApplication beside a Valve game's unrelated
+// NSValveApplication), because the program's own choice wins over a guess.
+// Classes made from guest code add no host ivars (guest ivars live in the i386
+// twin), but check the sizes anyway: object_setClass on a mismatch corrupts the
+// heap. AppKit state belongs to the main thread, so the swap runs there.
+// explicit also blocks until done (call_host needs the class before it sends the
+// message); an image load may run while the main thread waits on us, so it
+// must not block.
+static int nsapp_guessed;	// NSApp's class came from image loading, not from the program
+static void nsapp_adopt(Class target, int explicit)
+{
+	// already that class: nothing to swap, so do not touch the main queue
+	if (NSApp && object_getClass(NSApp) == target && !(explicit && nsapp_guessed)) return;
+	void (^swap)(void) = ^{
+		if (!NSApp || !gclass_of_host(target)) return;
+		Class cur = object_getClass(NSApp);
+		if (target == cur) {
+			if (explicit) nsapp_guessed = 0;
+			return;
+		}
+		if (![target isSubclassOfClass:cur] && !(explicit && nsapp_guessed)) return;
+		if (class_getInstanceSize(cur) != class_getInstanceSize(target)) {
+			LOG("objc: NSApp stays a %s: %s has a different instance size (%zu, %zu)\n",
+			    class_getName(cur), class_getName(target),
+			    class_getInstanceSize(cur), class_getInstanceSize(target));
+			return;
+		}
+		object_setClass(NSApp, target);
+		nsapp_guessed = !explicit;
+		LOG("objc: NSApp is now a %s\n", class_getName(target));
+	};
+	if ([NSThread isMainThread]) swap();
+	else if (explicit) dispatch_sync(dispatch_get_main_queue(), swap);
+	else dispatch_async(dispatch_get_main_queue(), swap);
+}
+
 static void call_host(id target, Class super_cls, SEL hsel, const char *selname,
 		      const uint32_t *ga, struct hres *r, g32 sret)
 {
 	if (!strcmp(selname, "makeCurrentContext") && [target isKindOfClass:[NSOpenGLContext class]]) {
 		[(NSOpenGLContext *)target makeCurrentContext];
-		extern void m32_gl_invalidate_state_cache(void);
-		void *cur_cgl = CGLGetCurrentContext();
-		if (cur_cgl != gl_last_context) { gl_last_context = cur_cgl; m32_gl_invalidate_state_cache(); }
+		gl_note_context(CGLGetCurrentContext());
 		return;
 	}
 	if (!strcmp(selname, "initWithAttributes:") && [target isKindOfClass:[NSOpenGLPixelFormat class]] && ga[0]) {
@@ -634,13 +696,12 @@ static void call_host(id target, Class super_cls, SEL hsel, const char *selname,
 	// +[ProgramApp sharedApplication] after mac32 made a plain NSApp (see
 	// mac32_early_app): give that object the program's class, so its
 	// sendEvent: and other overrides run (NSValveApplication, SDLApplication).
-	// Classes made from guest code add no host ivars, so the swap is safe.
-	if (!strcmp(selname, "sharedApplication") && object_isClass(target) && target != (id)[NSApplication class] &&
-	    [(Class)target isSubclassOfClass:[NSApplication class]] && NSApp &&
-	    object_getClass(NSApp) == [NSApplication class] && gclass_of_host((Class)target)) {
-		object_setClass(NSApp, (Class)target);
-		LOG("objc: NSApp is now a %s\n", class_getName((Class)target));
-	}
+	// Only a guest-defined subclass: NSApplication itself, from any thread,
+	// must not wait on the main thread here (that can deadlock).
+	if (!strcmp(selname, "sharedApplication") && object_isClass(target) &&
+	    target != (id)[NSApplication class] &&
+	    [(Class)target isSubclassOfClass:[NSApplication class]] && gclass_of_host((Class)target))
+		nsapp_adopt((Class)target, 1);
 	if (want_foreground && !strcmp(selname, "sharedApplication") && object_isClass(target)) {
 		NSApplication *had = NSApp;
 		call_host(target, super_cls, hsel, "sharedApplication (first)", ga, r, sret);
@@ -1269,6 +1330,20 @@ static void cxx_special(id self, const char *name)
 static void cxx_destruct_imp(id self, SEL _cmd) { (void)_cmd; cxx_special(self, ".cxx_destruct"); }
 static id cxx_construct_imp(id self, SEL _cmd) { (void)_cmd; cxx_special(self, ".cxx_construct"); return self; }
 
+// class_getInstanceMethod can run a class's +initialize, which is guest code,
+// while its image is still loading. Reading the method lists runs nothing.
+static Method quiet_method(Class c, SEL s)
+{
+	for (; c; c = class_getSuperclass(c)) {
+		unsigned n = 0;
+		Method *m = class_copyMethodList(c, &n), hit = NULL;
+		for (unsigned i = 0; i < n && !hit; i++) if (method_getName(m[i]) == s) hit = m[i];
+		free(m);
+		if (hit) return hit;
+	}
+	return NULL;
+}
+
 static void install(Class cls, Class lookup, struct gmeth *m, int n, int meta)
 {
 	for (int i = 0; i < n; i++) {
@@ -1281,7 +1356,7 @@ static void install(Class cls, Class lookup, struct gmeth *m, int n, int meta)
 			continue;
 		}
 		SEL s = sel_registerName(m[i].sel);
-		Method hm = meta ? class_getClassMethod(lookup, s) : class_getInstanceMethod(lookup, s);
+		Method hm = quiet_method(meta ? object_getClass(lookup) : lookup, s);
 		const char *t = hm ? method_getTypeEncoding(hm) : host_types(m[i].types);
 		class_replaceMethod(cls, s, fwd_for(t), t);
 	}
@@ -1382,7 +1457,7 @@ static void add_outlet_setters(Class c, struct gclass *gc)
 		char sel[256];
 		snprintf(sel, sizeof sel, "set%c%s:", toupper((unsigned char)name[0]), name + 1);
 		SEL s = sel_registerName(sel);
-		if (class_getInstanceMethod(c, s) || find_imp(gc, sel, 0, NULL)) continue;
+		if (quiet_method(c, s) || find_imp(gc, sel, 0, NULL)) continue;
 		class_addMethod(c, s, (IMP)outlet_setter, "v@:@");
 	}
 }

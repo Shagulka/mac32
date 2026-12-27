@@ -15,6 +15,7 @@
 #include <stdarg.h>
 #include <pthread.h>
 #include <os/lock.h>
+#include <stdatomic.h>
 
 uint64_t host_invoke(void *fn, const uint64_t ints[6], const double fps[8],
 		     const uint64_t *stk, long nstk, double *xmm0_out);
@@ -321,14 +322,24 @@ void print_recent_calls(void)
 // OpenGL with no context current on this thread. Old NSOpenGLView made its
 // context current whenever it drew, and it stayed current, so programs (Celestia)
 // make it current on one thread and draw from another. Stand in with the
-// context the program last made current.
-void *gl_last_context;
+// context the program last made current. It is retained: a program can still
+// call OpenGL after it lets go of its context (Portal and Half-Life 2 on quit).
+extern void m32_gl_invalidate_state_cache(void);
+static _Atomic(CGLContextObj) gl_last_context;
 static __thread int gl_thread_has_ctx;
+void gl_note_context(void *c)
+{
+	if (c == atomic_load(&gl_last_context)) return;
+	m32_gl_invalidate_state_cache();
+	if (c) CGLRetainContext(c);
+	CGLContextObj old = atomic_exchange(&gl_last_context, (CGLContextObj)c);
+	if (old) CGLReleaseContext(old);
+}
 static void gl_adopt_context(const char *name)
 {
 	static int said;
 	if (!said++) LOG("%s with no current OpenGL context: using the last one made current\n", name);
-	CGLSetCurrentContext(gl_last_context);
+	CGLSetCurrentContext(atomic_load(&gl_last_context));
 	gl_thread_has_ctx = 1;
 }
 
@@ -338,7 +349,7 @@ extern void m32_gl_flush_batch(void);
 void hostcall_dispatch(uint32_t idx, uint32_t *args, struct hres *r)
 {
 	struct hfn *h = table[idx];
-	if (__builtin_expect(h->gl && !gl_thread_has_ctx && gl_last_context, 0)) {
+	if (__builtin_expect(h->gl && !gl_thread_has_ctx && atomic_load_explicit(&gl_last_context, memory_order_relaxed), 0)) {
 		if (CGLGetCurrentContext()) gl_thread_has_ctx = 1;
 		else gl_adopt_context(h->name);
 	}
@@ -378,4 +389,5 @@ void thunks_init(void)
 	thunks_cf_init();
 	thunks_carbon_init();
 	thunks_qd_init();
+	thunks_qt_init();
 }

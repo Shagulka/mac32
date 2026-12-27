@@ -3,7 +3,7 @@
 //
 // SDL makes an NSQuickDrawView, asks it for its qdPort, writes pixels straight
 // into the port's pixel map and calls QDFlushPortBuffer to show them. Here
-// NSQuickDrawView is a plain NSView whose port is a small record in guest
+// NSQuickDrawView is a flipped NSView whose port is a small record in guest
 // memory: a PixMap whose pixels are a guest buffer the size of the whole
 // window (SDL offsets into it past the title bar, as QuickDraw window ports
 // worked). A flush copies the view's part of the buffer into its layer.
@@ -128,6 +128,12 @@ static void port_show(struct port *p)
 
 @implementation NSQuickDrawView
 - (BOOL)isOpaque { return YES; }
+// QuickDraw's origin is the top left, so Apple's NSQuickDrawView is flipped. SDL 1.2.13
+// leans on that: it converts the mouse point with [window_view convertPoint:fromView:nil]
+// and reads p->y as a top-down row. A plain (unflipped) view gives bottom-up y and the
+// pointer moves the wrong way vertically. A flipped layer-backed view still shows a
+// layer.contents image upright, so port_show needs no change.
+- (BOOL)isFlipped { return YES; }
 - (uint32_t)qdPort
 {
 	pthread_mutex_lock(&plk);

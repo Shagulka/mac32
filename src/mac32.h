@@ -85,6 +85,7 @@ int32_t macho_image_slide(uint32_t i);			// search every loaded image
 g32 macho_entry(struct image *img);
 g32 macho_main(struct image *img);
 void set_guest_bundle(const char *path);
+int mac32_fsspec_path(const void *spec, char *buf, size_t len);	// legacy.m: POSIX path of an FSSpec mac32 filled in; an OSErr
 const char *macho_addr_name(g32 addr, g32 *off);	// for crash reports
 
 // guest-side process state
