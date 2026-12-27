@@ -613,7 +613,7 @@ static void call_host(id target, Class super_cls, SEL hsel, const char *selname,
 {
 	if (!strcmp(selname, "makeCurrentContext") && [target isKindOfClass:[NSOpenGLContext class]]) {
 		[(NSOpenGLContext *)target makeCurrentContext];
-		gl_last_context = CGLGetCurrentContext();
+		gl_note_context(CGLGetCurrentContext());
 		return;
 	}
 	// +[ProgramApp sharedApplication] after mac32 made a plain NSApp (see

@@ -15,6 +15,7 @@
 #include <stdarg.h>
 #include <pthread.h>
 #include <os/lock.h>
+#include <stdatomic.h>
 
 uint64_t host_invoke(void *fn, const uint64_t ints[6], const double fps[8],
 		     const uint64_t *stk, long nstk, double *xmm0_out);
@@ -292,8 +293,16 @@ void print_recent_calls(void)
 // OpenGL with no context current on this thread. Old NSOpenGLView made its
 // context current whenever it drew, and it stayed current, so programs (Celestia)
 // make it current on one thread and draw from another. Stand in with the
-// context the program last made current.
-void *gl_last_context;
+// context the program last made current. It is retained: a program can still
+// call OpenGL after it lets go of its context (Portal and Half-Life 2 on quit).
+static _Atomic(CGLContextObj) gl_last_context;
+void gl_note_context(void *c)
+{
+	if (c == atomic_load(&gl_last_context)) return;
+	if (c) CGLRetainContext(c);
+	CGLContextObj old = atomic_exchange(&gl_last_context, (CGLContextObj)c);
+	if (old) CGLReleaseContext(old);
+}
 static void gl_adopt_context(const char *name)
 {
 	static int said;

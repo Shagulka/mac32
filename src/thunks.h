@@ -21,7 +21,7 @@ struct hfn {
 #define D(n, sz, i) { .name = n, .kind = 'D', .size = sz, .init = i }
 
 void thunk_register(struct hfn *list, size_t n);
-extern void *gl_last_context;			// the CGL context the program last made current
+void gl_note_context(void *cgl);		// remember the context the program made current
 g32 hfn_stub(struct hfn *f);				// a stub for a dynamically made entry
 #define REGISTER(list) thunk_register(list, sizeof list / sizeof list[0])
 
