@@ -17,9 +17,10 @@ objs=()
 for f in algorithm any atomic bind charconv chrono condition_variable condition_variable_destructor exception \
 	 functional future hash ios ios.instantiations iostream legacy_debug_handler legacy_pointer_safety locale \
 	 memory mutex mutex_destructor new_handler optional random random_shuffle regex shared_mutex stdexcept \
-	 string strstream system_error thread typeinfo valarray variant vector verbose_abort; do
-	o=obj/cxx/$f.o
-	if clang++ $FLAGS -c "$L/libcxx/src/$f.cpp" -o "$o" 2> "obj/cxx/$f.err"; then objs+=("$o")
-	else echo "libc++: $f.cpp did not build (obj/cxx/$f.err)" >&2; fi
+	 string strstream system_error thread typeinfo valarray variant vector verbose_abort \
+	 ryu/d2fixed ryu/d2s ryu/f2s; do
+	o=obj/cxx/${f//\//_}.o
+	if clang++ $FLAGS -c "$L/libcxx/src/$f.cpp" -o "$o" 2> "${o%.o}.err"; then objs+=("$o")
+	else echo "libc++: $f.cpp did not build (${o%.o}.err)" >&2; fi
 done
 printf "cxxrt/%s\n" "${objs[@]}" > obj/cxx/list
