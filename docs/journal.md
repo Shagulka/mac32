@@ -12,7 +12,7 @@ Contents: [Timeline](#timeline) · [Rosetta](#rosetta-and-32-bit-code) ·
 [Memory and threads](#memory-and-threads) · [Loader](#loader) ·
 [C library](#c-library) · [C++](#c) · [Objective-C and AppKit](#objective-c-and-appkit) ·
 [Windows and input](#windows-and-input) · [Graphics and text](#graphics-and-text) ·
-[Sound and video](#sound-and-video) · [Files](#file-records) ·
+[Sound and video](#sound-and-video) · [QuickTime 7](#quicktime-7) · [Files](#file-records) ·
 [Generated bridges](#generated-bridges) · [Steam](#steam) ·
 [Programs](#programs) · [Calls that fail on purpose](#calls-that-fail-on-purpose) ·
 [Building](#building) · [Testing and debugging](#testing-and-debugging)
@@ -28,6 +28,7 @@ Contents: [Timeline](#timeline) · [Rosetta](#rosetta-and-32-bit-code) ·
 | Oct 13 | Counter-Strike's round-end crash, the NSApp class swap, C library gaps, CI. |
 | Oct 14 | MIDI music through MusicPlayer and a small QuickTime; file records. |
 | Dec 26 | Builds with Xcode 27. |
+| Dec 28 | MPEG Streamclip runs on Apple's own QuickTime 7. |
 
 The changes of Oct 13 and 14 pass the self-test, but most have not been used by
 a program yet: [#18](https://github.com/Shagulka/mac32/issues/18).
@@ -174,6 +175,12 @@ in edx:eax.
 - Nib outlets: AppKit calls `set<Outlet>:` if the object answers it, else writes
   a host ivar, and never uses KVC. Each guest object ivar without a setter gets
   one. Host classes are made at load, so nibs can create them.
+- A worker thread's screen calls go to the main thread. If the main thread waits
+  for an NSLock that worker holds, neither can go on, so it runs those calls
+  while it waits. Other kinds of lock still block it.
+- Old nibs can hold a number as a table column's identifier. AppKit compares it
+  as a string when it converts a combo box, so mac32 makes it one first
+  (MPEG Streamclip).
 - `+poseAsClass:` onto NSApplication is remembered for NSApplicationMain.
 - Converted by hand: `stringWithFormat:`, `countByEnumeratingWithState:`,
   `getRectsBeingDrawn:count:`, NSTrackingRectTag, and `getBitmapDataPlanes:`,
@@ -266,6 +273,43 @@ OpenTTD 1.1.5 has two music drivers:
 The host side has played a one-second MIDI file. OpenTTD's build comes without
 songs (`no_music.obm`), so a real test needs a music set. QuickTime video:
 [#10](https://github.com/Shagulka/mac32/issues/10).
+
+## QuickTime 7
+
+`MAC32_QUICKTIME` names a folder with Apple's 32-bit QuickTime 7.6.4. mac32 loads
+its libraries as guest code, and the `tb*` files and `toolbox.c` supply the Mac
+Toolbox under it. Those entries replace mac32's own small QuickTime, and only
+when the variable is set.
+
+- **Components.** They come from the `thng` and `thga` resources of each
+  `.component`. `GetComponentInfo` must return the component's own ID in the
+  flags mask field, since QuickTime uses it to tell a component from an open
+  instance.
+- **Search order.** `QuickTimeMPEG` goes first. `QuickTimeComponents` has a
+  sound-only alias of the MPEG importer, and a program that asks for the importer
+  by type alone got that one: sound, no picture.
+- **Lookups.** The codecs look up a long list of old Carbon calls and quit if one is
+  absent, though they use few. `dlsym` gives them a stub that logs the name if
+  it is called. `dlsym` must also clear the last error first, or a good result
+  looks like a failure.
+- **Sound converter.** In a packed format one frame is one packet. When the input
+  callback returns false it has no data for now, which is not the end of the
+  stream. Only `SoundConverterEndConversion` flushes.
+- **AudioFormat.** Five of its queries (matrix mix map, channel map, layout compare,
+  balance fade, panning matrix) carry pointers in the specifier. Left as 32-bit,
+  they made all sound silent, with no error.
+- **Aliases.** An alias to a file that does not exist yet returns `fnfErr` (-43) but
+  still fills in the alias or the `FSSpec`. Export and Save As depend on that.
+- **Not faults.** QuickTime does not export a muxed MPEG-1 file as WAVE (-2004). It
+  refuses MPEG-1 files with mono sound over 192 kbit/s (-2048), which the MPEG-1
+  standard does not allow; ffmpeg's default for mono is 384. It has no MPEG-2
+  decoder (-2048).
+
+`mac32 check` reads only the program's own imports, so it does not show what
+QuickTime needs. `MAC32_MISSING=log` does.
+
+Not tested: text over the video (`DrawText`), long files, and any program but
+MPEG Streamclip.
 
 ## File records
 
@@ -363,6 +407,9 @@ The README lists what runs. Here is what is particular to each.
   `ICommandLine::ParmValue` is in other vtable slots.
 - **OpenTTD 1.1.5**: a 10.4 program at a fixed address. Runs from its own folder
   with OpenGFX in `data/`.
+- **MPEG Streamclip 1.9.3 beta 8**: needs QuickTime 7 (above). Its "High Level" audio
+  mode doubles the volume of MP2 sound on the way in, and it writes MP2 at half
+  volume. That is the program's choice.
 - **VLC 1.1.12**: [#8](https://github.com/Shagulka/mac32/issues/8).
 - **Celestia 1.6.1**: [#7](https://github.com/Shagulka/mac32/issues/7).
 - **Firefox 3.6.28**: [#9](https://github.com/Shagulka/mac32/issues/9).
@@ -382,8 +429,8 @@ does, and the program carries on:
 - Signals: accepted, never delivered
   ([#13](https://github.com/Shagulka/mac32/issues/13))
 - Carbon event and window calls: "no events", since Cocoa drives them
-- QuickTime other than MIDI: image codecs (ScummVM), the Tune Toolbox and Note
-  Allocator (SDL_mixer), recording and GWorlds (Valve's `video_quicktime.dylib`)
+- QuickTime other than MIDI, without Apple's QuickTime 7: image codecs (ScummVM),
+  the Tune Toolbox and Note Allocator (SDL_mixer), recording and GWorlds (Valve's `video_quicktime.dylib`)
 - `KeyTranslate`: 0
 
 ## Building

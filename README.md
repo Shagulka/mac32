@@ -21,6 +21,7 @@ videos, mouse, keyboard, saves and Steam.
 | Portal, Half-Life 2 (Nov 2024 Mac builds) | Menus and maps load. Valve's build cannot make fonts; mac32 patches that in memory (see [Game patches](#game-patches)). Sound and a full playthrough not tested. |
 | Counter-Strike 1.6 | Plays online on official VAC-secured servers, and on servers you host yourself. Some menu background tiles draw as black stripes. |
 | Counter-Strike: Source (last Mac build) | Does not run. Valve's last Mac download is inconsistent: its game code was built against an older engine library (`tier0`) than the one it ships with, so it cannot run on any Mac as downloaded. mac32 gets it as far as starting the game code (a launcher patch, Half-Life 2's borrowed `hl2_osx`, older Steam interfaces). |
+| MPEG Streamclip 1.9.3 beta 8 | Opens, plays, trims and converts MOV, MP4, DV and MPEG-1 files. Needs [Apple's QuickTime 7](#quicktime-7). MPEG-2 video does not play. Tested with short clips only. |
 | ScummVM 1.1.1 | Runs games: Beneath a Steel Sky plays its intro. |
 | Tux Paint 0.9.21 | Starts and draws its full interface. |
 | DOSBox 0.74 | Starts, draws the DOS prompt and starts its sound. Keyboard not tested yet. |
@@ -101,6 +102,31 @@ when a Source game holds more than one. Half-Life's GoldSrc games share one
 folder and have no `gameinfo.txt`, so mac32 cannot tell them apart: Counter-Strike
 needs `MOD=cstrike`, and without it `hl_osx` runs Half-Life.
 
+### QuickTime 7
+
+macOS has no 32-bit QuickTime, so a program that plays or converts video needs
+Apple's own. mac32 does not include it, but can run QuickTime 7.6.4 for Leopard
+from a folder. Nothing is installed in macOS.
+
+Get `QuickTime764_Leopard.dmg` from Apple, then unpack it:
+
+```bash
+mkdir -p ~/QuickTime7 /tmp/qt7
+hdiutil attach -readonly -nobrowse -mountpoint /tmp/qt7 QuickTime764_Leopard.dmg
+find /tmp/qt7 -name Archive.pax.gz -exec tar -xzf {} -C ~/QuickTime7 \;
+hdiutil detach /tmp/qt7
+```
+
+Tell mac32 where it is, once for each app that needs it:
+
+```bash
+mac32 config "MPEG Streamclip.app" set env=MAC32_QUICKTIME=$HOME/QuickTime7
+mac32 run "MPEG Streamclip.app"
+```
+
+QuickTime 7 cannot play MPEG-2 video by itself. Apple sold that decoder
+separately, and mac32 has not been tried with it.
+
 ## How it works
 
 - **32-bit code in a 64-bit process.** Rosetta 2 still runs 32-bit x86 code if
@@ -126,6 +152,9 @@ needs `MOD=cstrike`, and without it `hl_osx` runs Half-Life.
 - **C++.** A 32-bit build of LLVM's libunwind and libc++abi gives programs
   exceptions and RTTI. The old GNU `std::string` and iostreams are rewritten to
   match GCC 4's memory layout, since old programs build parts of them inline.
+- **QuickTime.** Apple's 32-bit QuickTime 7 runs as part of the program. mac32
+  supplies the old Mac Toolbox under it: components, resources, files, QuickDraw
+  and the sound converter.
 - **Steam.** The game's own 32-bit `libsteam_api` talks to the running 64-bit
   Steam client through mac32, which stands in for each interface. Method slots
   are measured from the game's library when it loads.
@@ -150,7 +179,8 @@ the vendor is left alone. `MAC32_NOPATCH=1` turns them all off.
 
 `mac32 run -v` writes a detailed log. If an app calls a system function mac32
 does not support yet, mac32 stops and logs the function's name with a stack
-trace.
+trace. A call from inside Apple's QuickTime is the exception: mac32 logs the name
+once, answers 0 and goes on.
 
 | Setting | Effect |
 |---|---|
@@ -159,6 +189,8 @@ trace.
 | `MAC32_JOINLOG=1` | Log thread joins and where a stuck thread waits |
 | `MAC32_HEAPCHECK=1` | Poison freed blocks to catch writes after free |
 | `MAC32_NSAPP_GUESS=0` | Do not switch NSApp to an NSApplication subclass just because a library defines one (use when a game's window events act oddly) |
+| `MAC32_QUICKTIME=folder` | Use Apple's [QuickTime 7](#quicktime-7) from this folder, the one that holds its `System/Library` |
+| `MAC32_MISSING=log` | Log each unsupported function once, answer 0 and go on, to list what a program needs. The program may then misbehave. |
 | `MAC32_NOPATCH=1` | Turn the game patches off (to tell a loader bug from a patch bug) |
 | `MAC32_STEAMARGS=name` | Log the raw arguments of Steam methods whose names contain this |
 | `MAC32_EXE_AS=path` | Tell the program it was started from this path (used to run a Source game with another game's launcher) |
@@ -187,7 +219,9 @@ and the end of its log. To add support for a missing function, see
 - mac32 does not touch ownership checks: Steam still checks that you own each
   game.
 - mac32 does not include any games or Apple files; you use your own copies.
-- Game controllers, voice chat input and QuickTime video are not supported yet.
+- Game controllers and voice chat input are not supported yet. QuickTime video
+  needs [Apple's QuickTime 7](#quicktime-7), and only MPEG Streamclip has been
+  tested with it.
   QuickTime MIDI music (the Movie Toolbox, as OpenTTD's `qtmidi` driver uses it)
   has a first version that has not yet run in an app.
 - mac32 does not change anti-cheat. Counter-Strike 1.6 has played on VAC-secured
