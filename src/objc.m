@@ -608,6 +608,44 @@ static void nsapp_adopt(Class target, int explicit)
 	else dispatch_async(dispatch_get_main_queue(), swap);
 }
 
+// Screen calls a worker thread hands to the main thread, which must also serve
+// them while it waits for a lock: the worker may hold that lock (MPEG Streamclip
+// at the end of an export). An old AppKit ran them on the worker itself.
+struct ui_job { void (^run)(void); dispatch_semaphore_t done; struct ui_job *next; };
+static struct ui_job *ui_jobs;
+static pthread_mutex_t ui_mutex = PTHREAD_MUTEX_INITIALIZER;
+static void ui_serve(void)
+{
+	for (;;) {
+		pthread_mutex_lock(&ui_mutex);
+		struct ui_job *j = ui_jobs;
+		if (j) ui_jobs = j->next;
+		pthread_mutex_unlock(&ui_mutex);
+		if (!j) return;
+		dispatch_semaphore_t done = j->done;	// j is on the worker's stack
+		dispatch_retain(done);
+		j->run();
+		dispatch_semaphore_signal(done);
+		dispatch_release(done);
+	}
+}
+static void ui_run(void (^run)(void))
+{
+	struct ui_job j = { run, dispatch_semaphore_create(0), NULL };
+	pthread_mutex_lock(&ui_mutex);
+	struct ui_job **p = &ui_jobs;
+	while (*p) p = &(*p)->next;
+	*p = &j;
+	pthread_mutex_unlock(&ui_mutex);
+	dispatch_async(dispatch_get_main_queue(), ^{ ui_serve(); });
+	dispatch_semaphore_wait(j.done, DISPATCH_TIME_FOREVER);
+	dispatch_release(j.done);
+}
+static void ui_lock(id lock)
+{
+	while (![lock lockBeforeDate:[NSDate dateWithTimeIntervalSinceNow:0.002]]) ui_serve();
+}
+
 static void call_host(id target, Class super_cls, SEL hsel, const char *selname,
 		      const uint32_t *ga, struct hres *r, g32 sret)
 {
@@ -635,12 +673,17 @@ static void call_host(id target, Class super_cls, SEL hsel, const char *selname,
 		// the drawing may be OpenGL done with this thread's context (the
 		// caller waits meanwhile, so the context is used by one thread)
 		CGLContextObj gl = CGLGetCurrentContext();
-		dispatch_sync(dispatch_get_main_queue(), ^{
+		ui_run(^{
 			CGLContextObj was = CGLGetCurrentContext();
 			if (gl) CGLSetCurrentContext(gl);
 			call_host(target, super_cls, hsel, selname, ga, r, sret);
 			if (gl) CGLSetCurrentContext(was);
 		});
+		return;
+	}
+	if (!strcmp(selname, "lock") && !super_cls && NSThread.isMainThread &&
+	    ([target isKindOfClass:NSLock.class] || [target isKindOfClass:NSRecursiveLock.class])) {
+		ui_lock(target);
 		return;
 	}
 	NSMethodSignature *sig;
