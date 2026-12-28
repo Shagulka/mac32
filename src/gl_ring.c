@@ -27,6 +27,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include "thunks.h"
+#include "gl_metal.h"
 
 #define NVAO 4096
 struct glr {			// tramp.s has the offsets (GLR_*)
@@ -43,8 +44,8 @@ _Static_assert(offsetof(struct glr, client) == 12 && offsetof(struct glr, vao) =
 #define NONE    0xffffffffu
 #define UNKNOWN 0xffffffffu
 #define NO_WIN  0xff800000u	// esp - NO_WIN is over 8 MB for every esp
-#define RING_BYTES (64u << 10)
-#define CMD_MAX (4 * (5 + 64 * 16))	// glUniformMatrix4fv of 64 matrices
+#define RING_BYTES (512u << 10)
+#define CMD_MAX (4 * (5 + 256 * 16))	// glUniformMatrix4fv of 256 matrices (GLR_MAX_COUNT)
 
 extern char t_start[];
 struct glr_cmd { const char *name; uint32_t fast, slow, op, pad; };
@@ -172,7 +173,8 @@ void glr_thread_end(struct hthread *t)
 static uint32_t binding(GLenum what)
 {
 	GLint b = 0;
-	glGetIntegerv(what, &b);
+	if (gl_metal_enabled) b = (GLint)gl_metal_binding(what);
+	else glGetIntegerv(what, &b);
 	return b ? (uint32_t)b : NONE;
 }
 

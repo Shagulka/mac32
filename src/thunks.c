@@ -10,6 +10,7 @@
 // Return codes: v, i, u, p, l, d, f (d and f come back in st(0)).
 #include "mac32.h"
 #include "thunks.h"
+#include "gl_metal.h"
 #include <OpenGL/OpenGL.h>
 #include <string.h>
 #include <stdarg.h>
@@ -428,4 +429,5 @@ void thunks_init(void)
 	thunks_qt_init();
 	cpu_fast_init(bind_fast);
 	glr_init(bind_fast);
+	gl_metal_init();
 }

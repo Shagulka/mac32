@@ -47,7 +47,7 @@ typedef void (*rawfn)(uint32_t *args, struct hres *r);
 void cpu_init(void);
 void cpu_fast_init(g32 (*bind)(const char *name, g32 fast));	// wire up the fast paths of tramp.s
 g32 cpu_tramp_addr(const char *sym);			// where the low copy of tramp.s has it
-enum { REL_GLR, REL_CONST, REL_SELF };
+enum { REL_GLR, REL_CONST, REL_SELF, REL_HEAP };
 void cpu_reloc(int kind, g32 base);			// give tramp.s the address of its data
 void cpu_slow_jump(const char *slow, g32 stub);		// point a SLOW jump of tramp.s at a host stub
 void cpu_thread_init(uint32_t stack_size);	// give this host thread a guest stack

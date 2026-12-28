@@ -29,6 +29,7 @@ F0(sqrtf) F0(floorf) F0(ceilf) F0(fabsf) F0(sqrt) F0(floor) F0(ceil) F0(fabs)
 F1(sinf) F1(cosf) F1(__sincosf) F1(tanf) F1(asinf) F1(acosf) F1(atan2f)
 F1(pthread_mutex_lock) F1(pthread_mutex_trylock) F1(pthread_mutex_unlock)
 F1(pthread_cond_signal) F1(pthread_cond_broadcast) F1(pthread_self)
+F0(udivdi3) F0(umoddi3) F0(divdi3) F0(moddi3) F0(malloc_size) F1(malloc) F1(free)
 #undef F0
 #undef F1
 static const struct fast { const char *name; char *fast, *slow; } fast_fn[] = {
@@ -45,6 +46,11 @@ static const struct fast { const char *name; char *fast, *slow; } fast_fn[] = {
 	{ "___sincosf", g32___sincosf, g32___sincosf_slow }, { "_tanf", g32_tanf, g32_tanf_slow },
 	{ "_asinf", g32_asinf, g32_asinf_slow }, { "_acosf", g32_acosf, g32_acosf_slow },
 	{ "_atan2f", g32_atan2f, g32_atan2f_slow }, { "_pthread_self", g32_pthread_self, g32_pthread_self_slow },
+	{ "___udivdi3", g32_udivdi3 }, { "___umoddi3", g32_umoddi3 },
+	{ "___divdi3", g32_divdi3 }, { "___moddi3", g32_moddi3 },
+	{ "_malloc_size", g32_malloc_size },
+}, fast_heap_fn[] = {
+	{ "_malloc", g32_malloc, g32_malloc_slow }, { "_free", g32_free, g32_free_slow },
 }, fast_mutex_fn[] = {	// (only for the mutexes of pthread.c, not with MAC32_FAST_MUTEX=0)
 	{ "_pthread_mutex_lock", g32_pthread_mutex_lock, g32_pthread_mutex_lock_slow },
 	{ "_pthread_mutex_trylock", g32_pthread_mutex_trylock, g32_pthread_mutex_trylock_slow },
@@ -88,6 +94,12 @@ static void wire(const struct fast *f, size_t n, g32 (*bind)(const char *name, g
 void cpu_fast_init(g32 (*bind)(const char *name, g32 fast))
 {
 	wire(fast_fn, sizeof fast_fn / sizeof fast_fn[0], bind);
+	// The cache holds up to 16 slab blocks per small class. Bypass it when
+	// lowmem must poison and verify every free. Anonymous pages start at zero.
+	if (!getenv("MAC32_HEAPCHECK")) {
+		cpu_reloc(REL_HEAP, low_pages(16 * 64, PROT_READ | PROT_WRITE));
+		wire(fast_heap_fn, sizeof fast_heap_fn / sizeof fast_heap_fn[0], bind);
+	}
 	if (fast_mutex) wire(fast_mutex_fn, sizeof fast_mutex_fn / sizeof fast_mutex_fn[0], bind);
 }
 

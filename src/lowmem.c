@@ -253,6 +253,10 @@ struct hdr {
 	uint32_t pad;		// ALIGN_BLOCK: start of its low_pages block
 };
 #define MAGIC 0x6d616c6c
+// i386 malloc_size and the small-block exchange slots in tramp.s.
+_Static_assert(sizeof(struct hdr) == 16 && offsetof(struct hdr, size) == 0 &&
+               offsetof(struct hdr, cls) == 4 && offsetof(struct hdr, magic) == 8 &&
+               MAGIC == 0x6d616c6c, "guest heap fast path ABI");
 #define PAGE_BLOCK 0xffffffffu
 #define ALIGN_BLOCK 0xfffffffeu
 #define NSMALL 128		// 16 .. 2048 step 16

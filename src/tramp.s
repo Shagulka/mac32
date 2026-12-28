@@ -198,6 +198,168 @@ _t_rel:
 	REL 2, movl 0(,\reg,4), \reg
 	.endm
 
+# Compiler-rt helpers. ebp bit 0 selects remainder, bit 1 signed input,
+# bit 31 the sign of the result. The absolute values fit in unsigned pairs
+# even for INT64_MIN. The divl instruction also preserves the zero trap.
+FAST _g32_udivdi3
+	xorl %ecx, %ecx
+	jmp Ldivide
+FAST _g32_umoddi3
+	movl $1, %ecx
+	jmp Ldivide
+FAST _g32_divdi3
+	movl $2, %ecx
+	jmp Ldivide
+FAST _g32_moddi3
+	movl $3, %ecx
+Ldivide:
+	pushl %ebp
+	pushl %ebx
+	pushl %edi
+	pushl %esi
+	movl %ecx, %ebp
+	movl 20(%esp), %eax
+	movl 24(%esp), %edx
+	movl 28(%esp), %esi
+	movl 32(%esp), %edi
+	testl $2, %ebp
+	jz Lunsigned
+	testl %edx, %edx
+	jns 1f
+	negl %eax
+	adcl $0, %edx
+	negl %edx
+	xorl $0x80000000, %ebp
+1:	testl %edi, %edi
+	jns Lunsigned
+	negl %esi
+	adcl $0, %edi
+	negl %edi
+	testl $1, %ebp
+	jnz Lunsigned
+	xorl $0x80000000, %ebp
+Lunsigned:
+	testl %edi, %edi
+	jnz Lwide
+	# Narrow divisor. Divide the high limb only if the quotient may overflow.
+	xorl %ebx, %ebx
+	cmpl %esi, %edx
+	jb 1f
+	movl %eax, %ecx
+	movl %edx, %eax
+	xorl %edx, %edx
+	divl %esi
+	movl %eax, %ebx
+	movl %ecx, %eax
+1:	divl %esi
+	testl $1, %ebp
+	jz Lquotient
+	movl %edx, %eax
+	xorl %edx, %edx
+	jmp Lsign
+Lwide:
+	# Align the leading bits, then subtract down to shift zero (<=32 steps).
+	xorl %ebx, %ebx
+	cmpl %edi, %edx
+	jb Ldone
+	bsrl %edi, %ebx
+	bsrl %edx, %ecx
+	subl %ebx, %ecx
+	xorl %ebx, %ebx
+	shldl %cl, %esi, %edi
+	shll %cl, %esi
+1:	addl %ebx, %ebx
+	cmpl %edi, %edx
+	jb 3f
+	ja 2f
+	cmpl %esi, %eax
+	jb 3f
+2:	subl %esi, %eax
+	sbbl %edi, %edx
+	incl %ebx
+3:	shrdl $1, %edi, %esi
+	shrl $1, %edi
+	decl %ecx
+	jns 1b
+Ldone:
+	testl $1, %ebp
+	jnz Lsign
+	movl %ebx, %eax
+	xorl %ebx, %ebx
+Lquotient:
+	movl %ebx, %edx
+Lsign:
+	testl %ebp, %ebp
+	jns 1f
+	negl %eax
+	adcl $0, %edx
+	negl %edx
+1:	popl %esi
+	popl %edi
+	popl %ebx
+	popl %ebp
+	ret
+
+# See struct hdr in lowmem.c. One cache line of exchange slots per small class,
+# never a linked list: no stale next pointer or ABA on concurrent reuse.
+# REL 3 addresses a page-aligned array. (cls-1)*64 selects the line.
+FAST _g32_malloc_size
+	movl 4(%esp), %ecx
+	xorl %eax, %eax
+	testl %ecx, %ecx
+	jz 1f
+	cmpl $0x6d616c6c, -8(%ecx)
+	jne 1f
+	movl -16(%ecx), %eax
+1:	ret
+
+FAST _g32_malloc
+	movl 4(%esp), %ecx
+	decl %ecx
+	cmpl $255, %ecx
+	ja _g32_malloc_slow
+	andl $0xf0, %ecx
+	REL 3, leal 0(,%ecx,4), %ecx
+1:	cmpl $0, (%ecx)			# don't lock empty slots
+	je 2f
+	xorl %eax, %eax
+	xchgl %eax, (%ecx)
+	testl %eax, %eax
+	jnz 3f
+2:	addl $4, %ecx
+	testl $63, %ecx
+	jnz 1b
+	jmp _g32_malloc_slow
+3:	movl $0x6d616c6c, -8(%eax)
+	ret
+SLOW _g32_malloc_slow
+
+FAST _g32_free
+	movl 4(%esp), %edx
+	testl %edx, %edx
+	jz 1f
+	cmpl $0x6d616c6c, -8(%edx)
+	jne _g32_free_slow
+	movl -12(%edx), %ecx
+	decl %ecx
+	cmpl $15, %ecx
+	ja _g32_free_slow
+	shll $4, %ecx
+	REL 3, leal 0(,%ecx,4), %ecx
+	movl $0, -8(%edx)
+2:	cmpl $0, (%ecx)
+	jne 3f
+	xorl %eax, %eax
+	lock cmpxchgl %edx, (%ecx)
+	je 1f				# published: never touch the block again
+3:	addl $4, %ecx
+	testl $63, %ecx
+	jnz 2b
+	movl $0x6d616c6c, -8(%edx)
+	jmp _g32_free_slow
+1:	ret
+SLOW _g32_free_slow
+
 # Largest sizes done here, from measurements on an M1 Pro: up to these the 32-bit
 # loop is no slower than the host at any alignment; above, a misaligned
 # destination loses up to 12%. The other functions win at every size (memcmp:
@@ -1290,7 +1452,7 @@ SLOW _g32_pthread_self_slow
 	.set GLR_VAO_EBUF, 64		# GLR_EBUF of each vertex array object
 	.set GLR_NVAO, 4096
 	.set GLR_WINDOW, 8 << 20
-	.set GLR_MAX_COUNT, 64		# largest array count; glr.end leaves room for it
+	.set GLR_MAX_COUNT, 256		# largest array count; glr.end leaves room for it
 
 	.pushsection __DATA,__glr_cmd
 	.globl _glr_cmd, _glr_cmd_end

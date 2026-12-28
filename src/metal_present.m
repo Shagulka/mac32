@@ -1,8 +1,8 @@
 // MetalFX Spatial Upscaler, Metal Optical-Flow Frame Generator,
 // Borderless Native Fullscreen presenter, and precision FPS limiter for mac32.
 //
-// Pipeline per native game frame (zero-copy IOSurface GL -> Metal):
-//   1. Hardware glBlitFramebufferEXT (Y-flip) from GL backbuffer -> IOSurface ring
+// Pipeline per native game frame (direct Metal or IOSurface GL -> Metal):
+//   1. Direct world/UI textures, or Y-flip the GL backbuffer into the IOSurface ring
 //   2. MetalFX Spatial Scaler (MTLFXSpatialScaler) -> Retina output texture
 //      (automatic crisp Metal Lanczos+CAS fallback when MetalFX cannot scale)
 //   3. Metal GPU Optical-Flow Motion-Compensated Frame Generator (2x):
@@ -13,6 +13,7 @@
 //   4. Precision hybrid sleep+spin FPS limiter (MAC32_FPS_LIMIT)
 //
 // Environment variables:
+//   MAC32_GL_METAL=1          Experimental Telltale GL command translation (implies Metal presenter)
 //   MAC32_METAL=0|1           Master Metal presenter switch (default: 1 if MetalFX/FG/upscale set, else 0)
 //   MAC32_METAL_UPSCALE=0|1   MetalFX Spatial Upscaling (default: 0; set 1 to enable)
 //   MAC32_METAL_FG=0|1        Metal Optical-Flow 2x Frame Generation (default: 0; set 1 to enable)
@@ -45,6 +46,7 @@
 #include <pthread.h>
 #include "mac32.h"
 #include "metal_present.h"
+#include "gl_metal.h"
 
 extern void m32_gl_invalidate_state_cache(void);
 
@@ -807,9 +809,10 @@ static double g_tel_used_gb = 0.0;
 static double g_tel_tot_gb  = 0.0;
 static double g_tel_app_gb  = 0.0;
 static double g_hud_cpu_ms  = 0.0;
+static double g_hud_gpu_scene_ms = 0.0;
 static double g_hud_gpu_comp_ms = 0.0;
 static double g_hud_gpu_pres_ms = 0.0;
-static uint64_t g_prev_thread_cpu_ns = 0;
+static __thread uint64_t g_prev_thread_cpu_ns = 0;
 
 #define FT_HIST_N 128
 static float    g_ft_ring[FT_HIST_N];
@@ -822,6 +825,14 @@ static double   g_ft_ema_ms = 16.67;
 static uint32_t g_stutter_total = 0;
 static uint64_t g_stutter_last_ns = 0;
 static float    g_stutter_last_ms = 0.0f;
+
+void m32_present_scene_time(double ms)
+{
+	if (ms <= 0.0 || ms > 200.0) return;
+	pthread_mutex_lock(&g_hud_lk);
+	g_hud_gpu_scene_ms = g_hud_gpu_scene_ms < 0.01 ? ms : g_hud_gpu_scene_ms * 0.85 + ms * 0.15;
+	pthread_mutex_unlock(&g_hud_lk);
+}
 
 static void record_gpu_compute_ms(double ms)
 {
@@ -842,7 +853,16 @@ static void record_gpu_present_ms(double ms)
 static void record_frame_telemetry(uint64_t now)
 {
 	// Measure render-thread CPU time per frame (excludes sleep/idle time)
-	uint64_t cns = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
+	// Under Rosetta CLOCK_THREAD_CPUTIME_ID can report native ticks as ns.
+	// Mach thread accounting returns seconds and microseconds on both ISAs.
+	thread_basic_info_data_t info;
+	mach_msg_type_number_t count = THREAD_BASIC_INFO_COUNT;
+	uint64_t cns = 0;
+	if (thread_info(pthread_mach_thread_np(pthread_self()), THREAD_BASIC_INFO,
+	                (thread_info_t)&info, &count) == KERN_SUCCESS) {
+		cns = ((uint64_t)info.user_time.seconds + info.system_time.seconds) * 1000000000ull
+		    + ((uint64_t)info.user_time.microseconds + info.system_time.microseconds) * 1000ull;
+	}
 	double cpuMs = -1.0;
 	if (g_prev_thread_cpu_ns > 0 && cns >= g_prev_thread_cpu_ns) {
 		double d = (double)(cns - g_prev_thread_cpu_ns) * 1e-6;
@@ -1007,6 +1027,7 @@ static void init_config_once(void)
 	if (e_m) g_metal_enabled = atoi(e_m) != 0;
 	else g_metal_enabled = (g_upscale_enabled || g_fg_enabled || g_aa_enabled) ? 1 : 0;
 
+	if (gl_metal_enabled) g_metal_enabled = 1;
 	if (g_fps_limit < 0) g_fps_limit = 0;
 	g_present_q = dispatch_queue_create("com.mac32.metal.present", DISPATCH_QUEUE_SERIAL);
 	g_fg_cb2_sem = dispatch_semaphore_create(1);
@@ -1106,6 +1127,12 @@ static int init_metal_once(void)
 		g_upscale_enabled,
 		g_fg_enabled == 2 ? "2x-quality" : (g_fg_enabled == 1 ? "2x-fast" : "off"), g_fps_limit);
 	return 1;
+}
+
+id<MTLCommandQueue> m32_present_queue(void)
+{
+	init_config_once();
+	return init_metal_once() ? g_queue : nil;
 }
 
 static void destroy_ring(void)
@@ -1484,7 +1511,7 @@ static int encode_present_tex(id<MTLCommandBuffer> cb, id<MTLTexture> tex, id<MT
 		hscale = g_hud_scale;
 		hnotch = g_hud_notch_px;
 		hCpuMs = g_hud_cpu_ms;
-		hGpuMs = g_hud_gpu_comp_ms + g_hud_gpu_pres_ms;
+		hGpuMs = g_hud_gpu_scene_ms + g_hud_gpu_comp_ms + g_hud_gpu_pres_ms;
 		ftHead = g_ft_head;
 		ftCnt  = g_ft_count;
 		stutLastNs = g_stutter_last_ns;
@@ -1812,7 +1839,7 @@ static void update_hud_title(NSWindow *win, int inW, int inH, int outW, int outH
 	totGB  = g_tel_tot_gb;
 	appGB  = g_tel_app_gb;
 	cpuMs  = g_hud_cpu_ms;
-	gpuMs  = g_hud_gpu_comp_ms + g_hud_gpu_pres_ms;
+	gpuMs  = g_hud_gpu_scene_ms + g_hud_gpu_comp_ms + g_hud_gpu_pres_ms;
 	stutTot = g_stutter_total;
 	if (g_ft_count >= 4) {
 		float w1 = 0.0f, w2 = 0.0f;
@@ -2149,7 +2176,7 @@ int m32_metal_handle_event(void *ns_event)
 		for (int i = 0; i < 4; i++) if (order[i] == g_upscale_enabled) { next = order[(i + 1) & 3]; break; }
 		g_upscale_enabled = next;
 		if (g_upscale_enabled) g_metal_enabled = 1;
-		else if (!g_fg_enabled && !g_aa_enabled && !g_fs_active && !getenv("MAC32_METAL")) g_metal_enabled = 0;
+		else if (!gl_metal_enabled && !g_fg_enabled && !g_aa_enabled && !g_fs_active && !getenv("MAC32_METAL")) g_metal_enabled = 0;
 		if (!g_metal_enabled) detach_overlay();
 		g_up_in_w = 0;
 		static const char *unames[4] = { "OFF", "1.5X BALANCED", "1.25X PERF", "2X NATIVE" };
@@ -2160,7 +2187,7 @@ int m32_metal_handle_event(void *ns_event)
 	if ((allowFKeys && noMods && kc == 98) || (ctrlOpt && kc == 5)) {
 		g_fg_enabled = (g_fg_enabled + 1) % 3;
 		if (g_fg_enabled) g_metal_enabled = 1;
-		else if (!g_upscale_enabled && !g_aa_enabled && !g_fs_active && !getenv("MAC32_METAL")) g_metal_enabled = 0;
+		else if (!gl_metal_enabled && !g_upscale_enabled && !g_aa_enabled && !g_fs_active && !getenv("MAC32_METAL")) g_metal_enabled = 0;
 		if (!g_metal_enabled) detach_overlay();
 		g_has_prev = 0;
 		static const char *fnames[3] = { "OFF", "2X FAST", "2X QUALITY" };
@@ -2251,6 +2278,11 @@ void m32_metal_capture_3d_world(void)
 {
 	init_config_once();
 	if (!g_metal_enabled || !g_ui_split_enabled) return;
+	if (gl_metal_enabled) {
+		gl_metal_split();
+		g_in_ui_pass = 1;
+		return;
+	}
 	CGLContextObj cgl = CGLGetCurrentContext();
 	if (!cgl || cgl != g_last_gl_cgl || g_last_gl_w <= 0 || g_last_gl_h <= 0) return;
 	int w3d = 0, h3d = 0, uiW = 0, uiH = 0;
@@ -2359,7 +2391,14 @@ static void run_metal_frame(CGLContextObj cgl, NSView *targetView, int glW, int 
 	int w3d = 0, h3d = 0, uiW = 0, uiH = 0;
 	effective_3d_size(glW, glH, &w3d, &h3d);
 	effective_ui_size(glW, glH, &uiW, &uiH);
-	if (!ensure_ring(cgl, w3d, h3d, uiW, uiH)) { g_world_captured = 0; g_in_ui_pass = 0; return; }
+	id<MTLTexture> directWorld = nil, directUI = nil;
+	if (gl_metal_enabled) {
+		gl_metal_finish(glW, glH, w3d, h3d, uiW, uiH, &directWorld, &directUI);
+		g_in_ui_pass = 0;
+		if (!directWorld) return;
+		w3d = (int)directWorld.width;
+		h3d = (int)directWorld.height;
+	} else if (!ensure_ring(cgl, w3d, h3d, uiW, uiH)) { g_world_captured = 0; g_in_ui_pass = 0; return; }
 
 	int drawW = 0, drawH = 0;
 	attach_overlay_to_view(targetView, scale, &drawW, &drawH);
@@ -2410,10 +2449,11 @@ static void run_metal_frame(CGLContextObj cgl, NSView *targetView, int glW, int 
 
 	ensure_work_textures(w3d, h3d, upW, upH);
 
-	// 1. Hardware Y-flip blit from OpenGL backbuffer -> zero-copy IOSurface
+	// 1. Direct render targets already have the presenter's orientation.
 	int slot = 0;
 	id<MTLTexture> uiTex = nil;
-	if (g_world_captured && g_ring_w == w3d && g_ring_h == h3d && g_ui_ring_w == uiW && g_ui_ring_h == uiH) {
+	if (gl_metal_enabled) uiTex = directUI;
+	else if (g_world_captured && g_ring_w == w3d && g_ring_h == h3d && g_ui_ring_w == uiW && g_ui_ring_h == uiH) {
 		slot = g_world_slot;
 		int uiSlot = g_ui_ring_idx;
 		g_ui_ring_idx = (g_ui_ring_idx + 1) % RING_N;
@@ -2439,7 +2479,7 @@ static void run_metal_frame(CGLContextObj cgl, NSView *targetView, int glW, int 
 	int curIdx  = g_hist_idx;
 	int prevIdx = (curIdx + HIST_N - 1) % HIST_N;
 	g_hist_idx  = (curIdx + 1) % HIST_N;
-	id<MTLTexture> srcTex  = g_ring[slot].mtlTex;
+	id<MTLTexture> srcTex  = directWorld ?: g_ring[slot].mtlTex;
 	id<MTLTexture> currTex = g_hist_tex[curIdx];
 	id<MTLTexture> prevTex = g_hist_tex[prevIdx];
 
@@ -2586,7 +2626,7 @@ static void run_metal_frame(CGLContextObj cgl, NSView *targetView, int glW, int 
 
 		// Commit GPU compute on g_queue immediately and signal g_compute_ev!
 		uint64_t waitSeq = 0;
-		if (didCompute) {
+		if (didCompute || gl_metal_enabled) {
 			waitSeq = ++g_compute_seq;
 			[cb encodeSignalEvent:g_compute_ev value:waitSeq];
 			if (g_hud_enabled) {
@@ -2619,18 +2659,19 @@ static void run_metal_frame(CGLContextObj cgl, NSView *targetView, int glW, int 
 							if (waitSeq) [cb1 encodeWaitForEvent:g_compute_ev value:waitSeq];
 							int ok1 = encode_present_tex(cb1, tCurr, tUi, sharpen, ndcX, ndcY, ndcW, ndcH, 0.0,
 										     tPrev, tFwd, tBwd, bSad, &fp, fgFast);
-							if (hudOn && ok1) {
-								[cb1 addCompletedHandler:^(id<MTLCommandBuffer> b) {
-									double d = (b.GPUEndTime - b.GPUStartTime) * 1000.0;
-									if (d > 0.0) record_gpu_present_ms(d * 2.0);
-								}];
-							}
 							[cb1 commit];
 							if (ok1) __atomic_add_fetch(&g_stats_out_frames, 1, __ATOMIC_RELAXED);
 
 							id<MTLCommandBuffer> cb2 = [g_present_queue commandBuffer];
 							int ok2 = encode_present_tex(cb2, tCurr, tUi, sharpen, ndcX, ndcY, ndcW, ndcH, pace_sec,
 										     nil, nil, nil, nil, NULL, 0u);
+							if (hudOn && ok1 && ok2) {
+								[cb2 addCompletedHandler:^(id<MTLCommandBuffer> b) {
+									double d = (cb1.GPUEndTime - cb1.GPUStartTime)
+									         + (b.GPUEndTime - b.GPUStartTime);
+									record_gpu_present_ms(d * 1000.0);
+								}];
+							}
 							[cb2 commit];
 							if (ok2) __atomic_add_fetch(&g_stats_out_frames, 1, __ATOMIC_RELAXED);
 						} else {
@@ -2696,7 +2737,7 @@ void m32_metal_present_nsgl(void *ns_opengl_context)
 			s_mt_cgl = cgl;
 			const char *emt = getenv("MAC32_GL_MT");
 			int want_mt = emt ? (atoi(emt) != 0) : m32_telltale_mode;
-			if (want_mt) {
+			if (want_mt && !gl_metal_enabled) {
 				CGLError me = CGLEnable(cgl, kCGLCEMPEngine);
 				fprintf(stderr, "[mac32] gl: kCGLCEMPEngine %s\n", me == kCGLNoError ? "enabled" : "unavailable");
 			}
@@ -2743,7 +2784,9 @@ void m32_metal_present_nsgl(void *ns_opengl_context)
 			}
 			double scale = g_scale_override > 0.0f ? (double)g_scale_override : physical_display_scale();
 			if (glW > 0 && glH > 0) {
-				run_metal_frame(cgl, targetView, glW, glH, scale, targetView.window);
+				if (gl_metal_enabled) {
+					@autoreleasepool { run_metal_frame(cgl, targetView, glW, glH, scale, targetView.window); }
+				} else run_metal_frame(cgl, targetView, glW, glH, scale, targetView.window);
 				did_metal = 1;
 			}
 		}
@@ -2791,7 +2834,7 @@ void m32_metal_set_upscale(int mode)
 	if (g_upscale_enabled == v) return;
 	g_upscale_enabled = v;
 	if (g_upscale_enabled) g_metal_enabled = 1;
-	else if (!g_fg_enabled && !g_aa_enabled && !g_fs_active) { g_metal_enabled = 0; detach_overlay(); }
+	else if (!gl_metal_enabled && !g_fg_enabled && !g_aa_enabled && !g_fs_active) { g_metal_enabled = 0; detach_overlay(); }
 	g_up_in_w = 0;
 	static const char *unames[4] = { "OFF", "1.5X BALANCED", "1.25X PERF", "2X NATIVE" };
 	fprintf(stderr, "[mac32] menu: MetalFX Spatial Upscaler = %s\n", unames[g_upscale_enabled]);
@@ -2805,7 +2848,7 @@ void m32_metal_set_fg(int mode)
 	if (g_fg_enabled == v) return;
 	g_fg_enabled = v;
 	if (g_fg_enabled) g_metal_enabled = 1;
-	else if (!g_upscale_enabled && !g_aa_enabled && !g_fs_active) { g_metal_enabled = 0; detach_overlay(); }
+	else if (!gl_metal_enabled && !g_upscale_enabled && !g_aa_enabled && !g_fs_active) { g_metal_enabled = 0; detach_overlay(); }
 	g_has_prev = 0;
 	static const char *fnames[3] = { "OFF", "2X FAST", "2X QUALITY" };
 	fprintf(stderr, "[mac32] menu: Metal Frame Generation = %s\n", fnames[g_fg_enabled]);
@@ -2819,7 +2862,7 @@ void m32_metal_set_aa(int on)
 	if (g_aa_enabled == v) return;
 	g_aa_enabled = v;
 	if (g_aa_enabled) g_metal_enabled = 1;
-	else if (!g_upscale_enabled && !g_fg_enabled && !g_fs_active) { g_metal_enabled = 0; detach_overlay(); }
+	else if (!gl_metal_enabled && !g_upscale_enabled && !g_fg_enabled && !g_fs_active) { g_metal_enabled = 0; detach_overlay(); }
 	fprintf(stderr, "[mac32] menu: Metal AA = %s\n", g_aa_enabled ? "ON" : "OFF");
 }
 
