@@ -10,6 +10,7 @@
 //   - Metal FXAA replacing legacy GL FXAA + Full Mac Screen (no letterbox)
 //   - In-game Graphics Settings menu injection (when pane_Graphics is present)
 //   - Automatic legal/logo intro & start-pane skip (disable with MAC32_SKIP_INTRO=0)
+#include <CoreFoundation/CoreFoundation.h>
 #include "../src/patches.h"
 #include "../src/metal_present.h"
 #include <stdio.h>
@@ -1025,6 +1026,27 @@ static uint32_t patch_shadow_size_in_ctor(struct image *img, g32 ctor, uint32_t 
 	return 0;
 }
 
+// The engine sets a flag in its preferences domain while it starts. If the flag is
+// still set at the next start, the last one died early, and the engine clears
+// prefs.prop: full screen, resolution and all other settings are gone, and the game
+// opens in a 1024x768 window. Under mac32 an early end is no sign of bad settings
+// (a killed or restarted program does it), so clear the flag and keep them.
+// MAC32_TELLTALE_SAFE_MODE=1 leaves the engine's own behavior.
+static void keep_preferences(void)
+{
+	const char *e = getenv("MAC32_TELLTALE_SAFE_MODE");
+	if (e && atoi(e)) return;
+	CFStringRef key = CFSTR("ttg:initializationInProgress"), app = CFSTR("com.TelltaleGames.Platform");
+	CFTypeRef v = CFPreferencesCopyAppValue(key, app);
+	if (!v) return;
+	if (CFGetTypeID(v) == CFStringGetTypeID() && CFEqual(v, CFSTR("true"))) {
+		CFPreferencesSetAppValue(key, CFSTR("false"), app);
+		CFPreferencesAppSynchronize(app);
+		fprintf(stderr, "[mac32] telltale: the last start was interrupted; keeping the game's settings\n");
+	}
+	CFRelease(v);
+}
+
 extern int m32_twd_shadow_fix;
 
 static int apply(struct image *img)
@@ -1049,6 +1071,8 @@ static int apply(struct image *img)
 		if (v == 512 || v == 1024 || v == 2048) want_sm = (uint32_t)v;
 	}
 	uint32_t sm_patched = patch_shadow_size_in_ctor(img, sm_ctor, want_sm);
+
+	keep_preferences();
 
 	// 3. Hook RenderFX_AfterEffects -> RenderDevice::ClearLetterBoxes (3D world vs UI split)
 	fn_clear_letterboxes = find_sym(img, "__ZN12RenderDevice16ClearLetterBoxesEi", "12RenderDevice", "ClearLetterBoxes");

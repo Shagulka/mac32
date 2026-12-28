@@ -88,8 +88,8 @@ static int translate(struct gm_shader *s, int vertex, NSMutableString *msl)
 	if (vertex)
 		[msl appendFormat:@"struct Input {%@};\nvertex Vary vs(Input in [[stage_in]], const device float4 "
 		                  @"*regs [[buffer(0)]], constant float2 &params [[buffer(1)]], "
-		                   "const device ushort *slots [[buffer(18)]], uint vid [[vertex_id]]) {\n"
-		                   "const device float4 *U = regs + (params.y > 0 ? slots[vid] : 0); float flip = "
+		                   "const device ushort *slots [[buffer(18)]], uint vid [[vertex_id]], uint iid [[instance_id]]) {\n"
+		                   "const device float4 *U = regs + (params.y > 0 ? slots[vid] : iid * uint(-params.y)); float flip = "
 				   "params.x;\nVary out = {}; float4 gl_Position;\n",
 		                  input];
 	else

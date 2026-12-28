@@ -4,6 +4,8 @@
 extern int gl_metal_enabled;
 void gl_metal_init(void);
 unsigned gl_metal_binding(unsigned pname);
+struct hfn;
+void gl_metal_run(unsigned *p, unsigned *end, struct hfn *const *ops);
 
 #ifdef __OBJC__
 #import <Metal/Metal.h>

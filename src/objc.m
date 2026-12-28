@@ -675,6 +675,11 @@ static void call_host(id target, Class super_cls, SEL hsel, const char *selname,
 		m32_fs_enter(target);
 		return;
 	}
+	if (!super_cls && m32_telltale_mode && !strcmp(selname, "setContentSize:") && [target isKindOfClass:[NSWindow class]]) {
+		float f[2];
+		memcpy(f, ga, 8);
+		if (m32_win_fit(target, f[0], f[1])) return;
+	}
 	if (!super_cls && m32_telltale_mode && !strcmp(selname, "clearDrawable") && [target isKindOfClass:[NSOpenGLContext class]]) {
 		int was_fs = m32_fs_is_ctx(target);
 		[(NSOpenGLContext *)target clearDrawable];

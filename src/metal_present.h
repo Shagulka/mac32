@@ -15,6 +15,8 @@ int  m32_fs_is_active(void);
 int  m32_fs_is_ctx(void *ns_opengl_context);
 void m32_fs_enter(void *ns_opengl_context);
 void m32_fs_exit(void);
+// A window for a w x h game that does not fit the screen: 1 if it was sized to fit.
+int  m32_win_fit(void *ns_window, double w, double h);
 int  m32_fs_map_mouse_location(double *x, double *y);
 int  m32_fs_unmap_cg_point(double *x, double *y, uint32_t display_id);
 

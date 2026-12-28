@@ -1403,8 +1403,10 @@ static void attach_overlay_to_view(NSView *parent, double scale, int *outDrawabl
 	double physScale = physical_display_scale();
 	double drawScale = physScale > layerScale ? physScale : layerScale;
 
-	int dw = (int)llround(b.size.width * drawScale);
-	int dh = (int)llround(b.size.height * drawScale);
+	// (in window points: the bounds are larger in a window m32_win_fit made)
+	NSSize pts = [parent convertSize:b.size toView:nil];
+	int dw = (int)llround(fabs(pts.width) * drawScale);
+	int dh = (int)llround(fabs(pts.height) * drawScale);
 	if (dw < 1) dw = 1;
 	if (dh < 1) dh = 1;
 	BOOL wantSync = g_fg_enabled ? YES : NO;
@@ -1872,12 +1874,12 @@ static void update_hud_title(NSWindow *win, int inW, int inH, int outW, int outH
 		strlcat(tags, cb, sizeof tags);
 	}
 	if (g_metal_enabled && g_fg_enabled) {
-		snprintf(l0, sizeof l0, "%.0f FPS (%.0fB) %.1fMS | 1%%L %.0f | STUT %u",
-			 outFps, baseFps, ms, low1Fps, stutTot);
+		snprintf(l0, sizeof l0, "%s%.0f FPS (%.0fB) %.1fMS | 1%%L %.0f | STUT %u",
+			 gl_metal_enabled ? "MTL " : "", outFps, baseFps, ms, low1Fps, stutTot);
 	} else {
 		double bms = baseFps > 0.1 ? (1000.0 / baseFps) : 0.0;
-		snprintf(l0, sizeof l0, "%.0f FPS %.1fMS | 1%%L %.0f | MAX %.1f | STUT %u",
-			 baseFps, bms, low1Fps, maxMs, stutTot);
+		snprintf(l0, sizeof l0, "%s%.0f FPS %.1fMS | 1%%L %.0f | MAX %.1f | STUT %u",
+			 gl_metal_enabled ? "MTL " : "", baseFps, bms, low1Fps, maxMs, stutTot);
 	}
 	if (inW > 0 && outW > 0) {
 		snprintf(l1, sizeof l1, "%dx%d -> %dx%d%s", inW, inH, outW, outH, tags);
@@ -2093,6 +2095,46 @@ void m32_fs_exit(void)
 	};
 	if ([NSThread isMainThread]) work();
 	else dispatch_sync(dispatch_get_main_queue(), work);
+}
+
+// The game asks for a window of its resolution, in points. At a Retina resolution
+// (3024x1964 on a 1512x982 screen) that is four times the screen, mostly outside
+// it. Fit the window to the screen, and give the content view bounds of the size
+// asked for: the game's own mouse and size arithmetic is in these.
+static void set_bounds(NSView *cv, NSSize size)
+{
+	NSRect old = cv.bounds;
+	if (NSEqualSizes(old.size, size)) return;
+	[cv setBoundsSize:size];
+	for (NSView *v in cv.subviews)		// (the OpenGL view fills the content view)
+		if (NSEqualRects(v.frame, old)) v.frame = cv.bounds;
+}
+int m32_win_fit(void *ns_window, double w, double h)
+{
+	NSWindow *win = (NSWindow *)ns_window;
+	__block int fitted = 0;
+	void (^work)(void) = ^{
+		NSScreen *scr = win.screen ?: [NSScreen mainScreen];
+		NSView *cv = win.contentView;
+		if (!scr || !cv || w < 1 || h < 1) return;
+		NSRect vis = scr.visibleFrame, room = [win contentRectForFrameRect:vis];
+		double k = MIN(room.size.width / w, room.size.height / h);
+		if (k >= 1.0) {		// it fits; undo an earlier fit
+			set_bounds(cv, cv.frame.size);
+			return;
+		}
+		[win setContentSize:NSMakeSize(floor(w * k), floor(h * k))];
+		set_bounds(cv, NSMakeSize(w, h));
+		NSRect f = win.frame;
+		f.origin.x = vis.origin.x + floor((vis.size.width - f.size.width) / 2);
+		f.origin.y = NSMaxY(vis) - f.size.height;
+		[win setFrameOrigin:f.origin];
+		LOG("window: %.0fx%.0f does not fit the screen, shown at %.0fx%.0f\n", w, h, floor(w * k), floor(h * k));
+		fitted = 1;
+	};
+	if ([NSThread isMainThread]) work();
+	else dispatch_sync(dispatch_get_main_queue(), work);
+	return fitted;
 }
 
 int m32_fs_map_mouse_location(double *x, double *y)
@@ -2770,6 +2812,21 @@ void m32_metal_present_nsgl(void *ns_opengl_context)
 			}
 			int glW = (int)llround(glView.bounds.size.width);
 			int glH = (int)llround(glView.bounds.size.height);
+			if (!g_fs_active) {
+				// OpenGL's surface has the size of the view on screen. In a window
+				// fitted to the screen it needs the size the game draws at.
+				static CGLContextObj s_fit_cgl = NULL;
+				static int s_fit_w = 0, s_fit_h = 0;
+				NSSize pts = [glView convertSize:glView.bounds.size toView:nil];
+				int fit = fabs(fabs(pts.width) - glW) > 1.0;
+				int fw = fit ? glW : 0, fh = fit ? glH : 0;
+				if (s_fit_cgl != cgl || s_fit_w != fw || s_fit_h != fh) {
+					if (fit) apply_fs_backing_size(ctx, glW, glH);
+					else if (s_fit_cgl == cgl) CGLDisable(cgl, kCGLCESurfaceBackingSize);
+					if (fit || s_fit_cgl == cgl) [ctx update];
+					s_fit_cgl = cgl; s_fit_w = fw; s_fit_h = fh;
+				}
+			}
 			if (g_fs_active) {
 				if (g_fs_req_w > 0 && g_fs_req_h > 0) {
 					glW = g_fs_req_w;

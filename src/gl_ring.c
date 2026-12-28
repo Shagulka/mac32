@@ -54,7 +54,7 @@ extern const struct glr_cmd glr_cmd[], glr_cmd_end[];
 int glr_on;
 _Atomic(uintptr_t) glr_state;		// owner (struct hthread *), + GLR_ARMED
 static struct glr *glr;
-static g32 glr_base;
+static g32 glr_base, glr_spare;
 static CGLContextObj glr_ctx;		// retained: its address stays its own
 static struct hfn *op_fn[128];
 
@@ -81,7 +81,20 @@ static void run_commands(void)
 	g32 p = glr_base, e = glr->wr;
 	struct hthread *t = hthread();
 	int n = 0;
-	for (; p < e; n++) {
+	if (gl_metal_enabled) {
+		// Array arguments contain absolute guest pointers into this page.
+		// Hand the intact page to Metal, then write into the previous one.
+		// gl_metal_run drains the previous run before returning its page.
+		if (!glr_spare) glr_spare = low_pages(RING_BYTES, PROT_READ | PROT_WRITE);
+		gl_metal_run(G2H(p), G2H(e), op_fn);
+		glr->base = glr_base = glr_spare;
+		glr->end = glr_base + RING_BYTES - CMD_MAX;
+		glr_spare = p;
+		// (one entry in the call history for the whole run: walking 8000
+		// commands here as well would read all of them twice)
+		t->recent[t->calls++ % RECENT_CALLS] = op_fn[*(uint32_t *)G2H(p) & 0xffff]->idx;
+		n = (int)((e - p) / 32);	// about the size of a command
+	} else for (; p < e; n++) {
 		uint32_t *c = G2H(p);
 		struct hfn *h = op_fn[c[0] & 0xffff];
 		t->recent[t->calls++ % RECENT_CALLS] = h->idx;
