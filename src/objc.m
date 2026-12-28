@@ -1531,12 +1531,18 @@ static void t_NSRunAlertPanel(uint32_t *args, struct hres *r)
 		NSString *msg = [NSString stringWithUTF8String:c];
 		free(c);
 		fprintf(stderr, "[mac32] alert: %s: %s\n", title.UTF8String, msg.UTF8String);
-		NSAlert *a = [[NSAlert new] autorelease];
-		a.messageText = title;
-		a.informativeText = msg;
 		NSString *b[3] = { A(2) ? objc_unwrap(A(2)) : @"OK", A(3) ? objc_unwrap(A(3)) : nil, A(4) ? objc_unwrap(A(4)) : nil };
-		for (int i = 0; i < 3; i++) if (b[i]) [a addButtonWithTitle:b[i]];
-		NSModalResponse resp = [a runModal];
+		NSString **bp = b;
+		__block NSModalResponse resp = 0;
+		void (^show)(void) = ^{
+			NSAlert *a = [[NSAlert new] autorelease];
+			a.messageText = title;
+			a.informativeText = msg;
+			for (int i = 0; i < 3; i++) if (bp[i]) [a addButtonWithTitle:bp[i]];
+			resp = [a runModal];
+		};
+		// old AppKit let a worker thread put up an alert; now only the main one may
+		if (NSThread.isMainThread) show(); else dispatch_sync(dispatch_get_main_queue(), show);
 		// NSAlertDefaultReturn 1, NSAlertAlternateReturn 0, NSAlertOtherReturn -1
 		RET(resp == NSAlertFirstButtonReturn ? 1 : resp == NSAlertSecondButtonReturn ? 0 : (uint32_t)-1);
 	}
