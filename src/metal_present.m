@@ -649,15 +649,17 @@ struct present_uniforms {
 	uint32_t pad2;
 };
 
+int m32_telltale_mode = 0;
+
 static int g_inited = 0;
 static int g_metal_enabled = 0;
 static int g_upscale_enabled = 0;
 static int g_fg_enabled = 0;
-static int g_aa_enabled = 1;
+static int g_aa_enabled = 0;
 static int g_full_mac_screen = 0;
-static int g_ui_split_enabled = 1;
+static int g_ui_split_enabled = 0;
 static int g_render_scale = 100; // 3D internal resolution % (35, 50, 67, 75, 100)
-static int g_hud_enabled = 1;
+static int g_hud_enabled = 0;
 static int g_fps_limit = 0;
 static float g_scale_override = 0.0f;
 
@@ -823,6 +825,14 @@ static void init_config_once(void)
 	if (g_inited) return;
 	g_inited = 1;
 
+	// Default Metal AA / 3D-UI split / HUD on only for Telltale Tool games;
+	// non-Telltale apps stay completely untouched unless explicitly configured via env.
+	if (m32_telltale_mode) {
+		g_aa_enabled = 1;
+		g_ui_split_enabled = 1;
+		g_hud_enabled = 1;
+	}
+
 	const char *e_up = getenv("MAC32_METAL_UPSCALE");
 	const char *e_fg = getenv("MAC32_METAL_FG");
 	const char *e_aa = getenv("MAC32_METAL_AA");
@@ -858,9 +868,17 @@ static void init_config_once(void)
 	g_fg_cb2_sem = dispatch_semaphore_create(1);
 }
 
+int m32_metal_wants_present(void)
+{
+	init_config_once();
+	return m32_telltale_mode || g_metal_enabled || g_fs_active ||
+	       g_fps_limit > 0 || g_hud_enabled || g_frame_cb != NULL;
+}
+
 static void install_hotkey_monitor_once(void)
 {
 	if (g_monitor_installed || ![NSThread isMainThread]) return;
+	if (!m32_telltale_mode && !g_metal_enabled && !g_fs_active) return;
 	g_monitor_installed = 1;
 	NSEventMask mask = NSEventMaskKeyDown | NSEventMaskKeyUp | NSEventMaskFlagsChanged;
 	[NSEvent addLocalMonitorForEventsMatchingMask:mask handler:^NSEvent *(NSEvent *ev) {
@@ -1205,13 +1223,17 @@ static void attach_overlay_to_view(NSView *parent, double scale, int *outDrawabl
 		[CATransaction flush];
 	}
 
-	// Match the host window's actual backingScaleFactor so CoreAnimation never
-	// shrinks CAMetalLayer into a quarter of the view.
+	// Match contentsScale to the window's backingScaleFactor so CoreAnimation never
+	// shrinks the layer into a quarter of the view, while sizing drawableSize to
+	// physical Retina pixels so MetalFX stays crisp even when Mac32.app Info.plist
+	// keeps NSHighResolutionCapable=false for non-Telltale apps.
 	double layerScale = parent.window ? parent.window.backingScaleFactor : physical_display_scale();
 	if (layerScale < 1.0) layerScale = 1.0;
+	double physScale = physical_display_scale();
+	double drawScale = physScale > layerScale ? physScale : layerScale;
 
-	int dw = (int)llround(b.size.width * layerScale);
-	int dh = (int)llround(b.size.height * layerScale);
+	int dw = (int)llround(b.size.width * drawScale);
+	int dh = (int)llround(b.size.height * drawScale);
 	if (dw < 1) dw = 1;
 	if (dh < 1) dh = 1;
 	BOOL wantSync = g_fg_enabled ? YES : NO;
@@ -1901,6 +1923,7 @@ int m32_metal_handle_event(void *ns_event)
 		}
 	}
 	if (ev.type != NSEventTypeKeyDown) return 0;
+	if (!m32_telltale_mode && !g_metal_enabled && !g_fs_active) return 0;
 
 	NSEventModifierFlags mods = ev.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
 	unsigned short kc = ev.keyCode;
@@ -1908,9 +1931,11 @@ int m32_metal_handle_event(void *ns_event)
 		      (NSEventModifierFlagControl | NSEventModifierFlagOption);
 	int noMods = (mods & (NSEventModifierFlagCommand | NSEventModifierFlagControl |
 			      NSEventModifierFlagOption | NSEventModifierFlagShift)) == 0;
+	// Never steal F6-F9 (Quick Save / Quick Load in Portal, HL2, etc.) outside Telltale games
+	int allowFKeys = m32_telltale_mode;
 
-	// F6 (97) or Ctrl+Opt+U (32): cycle MetalFX Spatial Upscaler (OFF -> PERF -> BALANCED -> NATIVE)
-	if ((noMods && kc == 97) || (ctrlOpt && kc == 32)) {
+	// F6 (97, Telltale only) or Ctrl+Opt+U (32): cycle MetalFX Spatial Upscaler
+	if ((allowFKeys && noMods && kc == 97) || (ctrlOpt && kc == 32)) {
 		static const int order[4] = { 0, 2, 1, 3 };
 		int next = 2;
 		for (int i = 0; i < 4; i++) if (order[i] == g_upscale_enabled) { next = order[(i + 1) & 3]; break; }
@@ -1923,8 +1948,8 @@ int m32_metal_handle_event(void *ns_event)
 		fprintf(stderr, "[mac32] hotkey: MetalFX Spatial Upscaler = %s\n", unames[g_upscale_enabled]);
 		return 1;
 	}
-	// F7 (98) or Ctrl+Opt+G (5): cycle Metal Frame Generation (OFF -> 2X FAST -> 2X QUALITY)
-	if ((noMods && kc == 98) || (ctrlOpt && kc == 5)) {
+	// F7 (98, Telltale only) or Ctrl+Opt+G (5): cycle Metal Frame Generation
+	if ((allowFKeys && noMods && kc == 98) || (ctrlOpt && kc == 5)) {
 		g_fg_enabled = (g_fg_enabled + 1) % 3;
 		if (g_fg_enabled) g_metal_enabled = 1;
 		else if (!g_upscale_enabled && !g_aa_enabled && !g_fs_active && !getenv("MAC32_METAL")) g_metal_enabled = 0;
@@ -1934,8 +1959,8 @@ int m32_metal_handle_event(void *ns_event)
 		fprintf(stderr, "[mac32] hotkey: Metal Frame Generation = %s\n", fnames[g_fg_enabled]);
 		return 1;
 	}
-	// F8 (100) or Ctrl+Opt+F (3): cycle FPS limit
-	if ((noMods && kc == 100) || (ctrlOpt && kc == 3)) {
+	// F8 (100, Telltale only) or Ctrl+Opt+F (3): cycle FPS limit
+	if ((allowFKeys && noMods && kc == 100) || (ctrlOpt && kc == 3)) {
 		static const int caps[] = { 0, 30, 40, 60, 90, 120 };
 		int next = caps[0];
 		for (size_t i = 0; i < sizeof caps / sizeof caps[0]; i++) {
@@ -1946,8 +1971,8 @@ int m32_metal_handle_event(void *ns_event)
 		fprintf(stderr, "[mac32] hotkey: FPS Limit = %d%s\n", g_fps_limit, g_fps_limit ? "" : " (uncapped)");
 		return 1;
 	}
-	// F9 (101) or Ctrl+Opt+H (4): toggle HUD
-	if ((noMods && kc == 101) || (ctrlOpt && kc == 4)) {
+	// F9 (101, Telltale only) or Ctrl+Opt+H (4): toggle HUD
+	if ((allowFKeys && noMods && kc == 101) || (ctrlOpt && kc == 4)) {
 		g_hud_enabled = !g_hud_enabled;
 		if (!g_hud_enabled && g_orig_title && [NSApp keyWindow] && !g_fs_active)
 			[NSApp keyWindow].title = g_orig_title;
@@ -2416,8 +2441,12 @@ static void run_metal_frame(CGLContextObj cgl, NSView *targetView, int glW, int 
 void m32_metal_present_nsgl(void *ns_opengl_context)
 {
 	init_config_once();
-	install_hotkey_monitor_once();
 	NSOpenGLContext *ctx = (NSOpenGLContext *)ns_opengl_context;
+	if (!m32_metal_wants_present()) {
+		[ctx flushBuffer];
+		return;
+	}
+	install_hotkey_monitor_once();
 	CGLContextObj cgl = (CGLContextObj)[ctx CGLContextObj];
 
 	// Disable GL vsync when our precision FPS limiter or Metal FG manages pacing,
@@ -2433,7 +2462,8 @@ void m32_metal_present_nsgl(void *ns_opengl_context)
 		if (s_mt_cgl != cgl) {
 			s_mt_cgl = cgl;
 			const char *emt = getenv("MAC32_GL_MT");
-			if (!emt || atoi(emt) != 0) {
+			int want_mt = emt ? (atoi(emt) != 0) : m32_telltale_mode;
+			if (want_mt) {
 				CGLError me = CGLEnable(cgl, kCGLCEMPEngine);
 				fprintf(stderr, "[mac32] gl: kCGLCEMPEngine %s\n", me == kCGLNoError ? "enabled" : "unavailable");
 			}
@@ -2502,8 +2532,11 @@ void m32_metal_present_nsgl(void *ns_opengl_context)
 
 int m32_metal_present_cgl(void *cgl_context)
 {
-	init_config_once();
 	CGLContextObj cgl = (CGLContextObj)cgl_context;
+	if (!m32_telltale_mode && !getenv("MAC32_FPS_LIMIT")) {
+		return (int)CGLFlushDrawable(cgl);
+	}
+	init_config_once();
 	if (cgl && g_fps_limit > 0) {
 		GLint zero = 0;
 		CGLSetParameter(cgl, kCGLCPSwapInterval, &zero);

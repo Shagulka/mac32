@@ -143,7 +143,7 @@ For 32-bit OpenGL games on Apple Silicon and modern macOS, `src/metal_present.m`
 - **Metal FXAA & 3D-Only Split** (`MAC32_METAL_AA=1`, `MAC32_UI_SPLIT=1`, `MAC32_RENDER_SCALE=35..100`): applies anti-aliasing, upscaling, and frame generation to the 3D world while keeping UI/subtitles crisp at native resolution.
 - **Borderless Native Fullscreen** (`MAC32_FULL_SCREEN=0|1|2`): replaces deprecated legacy `NSOpenGLContext -setFullScreen` / `CGDisplaySwitchToMode` with a borderless Retina fullscreen window supporting 16:9 (`0`), Full Mac Screen (`1`), and No-Notch (`2`).
 - **Precision FPS Limiter & 4-Line Telemetry HUD** (`MAC32_FPS_LIMIT=<N>`, `MAC32_HUD=1`): live FPS/frametime, resolution & active Metal modes, system CPU %, Apple Silicon GPU %, RAM (total + app), and Battery %, live Watts (`-XX.XW`/`+XX.XW`), and remaining time.
-- **Hotkeys** (windowed & fullscreen): `F6` / `Ctrl+Opt+U` (cycle MetalFX), `F7` / `Ctrl+Opt+G` (cycle Frame Gen), `F8` / `Ctrl+Opt+F` (cycle FPS limit), `F9` / `Ctrl+Opt+H` (toggle HUD).
+- **Hotkeys** (Telltale games: `F6`–`F9` or `Ctrl+Opt+U/G/F/H`; other games with `MAC32_METAL=1`: `Ctrl+Opt+U/G/F/H` only so `F6`–`F9` quicksave/quickload stay untouched): cycle MetalFX (`F6`/`U`), cycle Frame Gen (`F7`/`G`), cycle FPS limit (`F8`/`F`), toggle HUD (`F9`/`H`).
 - **Modern macOS Input Fixes**: local physical key-state tracking for `CGEventSourceKeyState` (works without Input Monitoring TCC on macOS 15+) and physical ANSI keyCode fallback so `WASD` and action keys work on non-Latin (e.g. Cyrillic) keyboard layouts.
 
 ## Game patches

@@ -452,6 +452,10 @@ static int w_TIAssignIf64(int64_t *p, int64_t v, int64_t cmp)
 	return __atomic_compare_exchange_n(p, &cmp, v, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
 }
 
+static void r_sinf(uint32_t *a, struct hres *r) { float x; memcpy(&x, &a[0], 4); r->st0 = sinf(x); r->flags |= F_ST0; }
+static void r_cosf(uint32_t *a, struct hres *r) { float x; memcpy(&x, &a[0], 4); r->st0 = cosf(x); r->flags |= F_ST0; }
+static void r_sqrtf(uint32_t *a, struct hres *r) { float x; memcpy(&x, &a[0], 4); r->st0 = sqrtf(x); r->flags |= F_ST0; }
+static void r_fabsf(uint32_t *a, struct hres *r) { float x; memcpy(&x, &a[0], 4); r->st0 = fabsf(x); r->flags |= F_ST0; }
 static void r_acosf(uint32_t *a, struct hres *r) { float x; memcpy(&x, &a[0], 4); r->st0 = acosf(x); r->flags |= F_ST0; }
 static void r_asinf(uint32_t *a, struct hres *r) { float x; memcpy(&x, &a[0], 4); r->st0 = asinf(x); r->flags |= F_ST0; }
 static void r_tanf(uint32_t *a, struct hres *r) { float x; memcpy(&x, &a[0], 4); r->st0 = tanf(x); r->flags |= F_ST0; }
@@ -541,10 +545,10 @@ static struct hfn libc2[] = {
 	G("_fabs", fabs, "d:d"), G("_round", round, "d:d"), G("_trunc", trunc, "d:d"), G("_hypot", hypot, "d:dd"),
 	G("_exp2", exp2, "d:d"), G("_sinh", sinh, "d:d"), G("_cosh", cosh, "d:d"), G("_tanh", tanh, "d:d"),
 	G("_ldexp", w_ldexp, "d:di"), G("_frexp", w_frexp, "d:dp"), G("_modf", w_modf, "d:dp"),
-	G("_sinf", sinf, "f:f"), G("_cosf", cosf, "f:f"), R("_tanf", r_tanf), R("_asinf", r_asinf),
-	R("_acosf", r_acosf), R("_atanf", r_atanf), R("_atan2f", r_atan2f), G("_sqrtf", sqrtf, "f:f"),
+	R("_sinf", r_sinf), R("_cosf", r_cosf), R("_tanf", r_tanf), R("_asinf", r_asinf),
+	R("_acosf", r_acosf), R("_atanf", r_atanf), R("_atan2f", r_atan2f), R("_sqrtf", r_sqrtf),
 	R("_powf", r_powf), R("_expf", r_expf), R("_logf", r_logf), G("_log10f", log10f, "f:f"),
-	R("_floorf", r_floorf), R("_ceilf", r_ceilf), G("_fmodf", fmodf, "f:ff"), G("_fabsf", fabsf, "f:f"),
+	R("_floorf", r_floorf), R("_ceilf", r_ceilf), G("_fmodf", fmodf, "f:ff"), R("_fabsf", r_fabsf),
 	G("_roundf", roundf, "f:f"), G("_modff", w_modff, "f:fp"), G("_exp2f", exp2f, "f:f"), G("_log2f", log2f, "f:f"),
 	G("_sinhf", sinhf, "f:f"), G("_coshf", coshf, "f:f"),
 	G("_lround", lround, "i:d"), G("_lroundf", lroundf, "i:f"), G("_llround", llround, "l:d"),

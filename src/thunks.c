@@ -344,14 +344,18 @@ static void gl_adopt_context(const char *name)
 }
 
 extern int m32_gl_batch_pending;
+extern int m32_telltale_mode;
 extern void m32_gl_flush_batch(void);
 
 void hostcall_dispatch(uint32_t idx, uint32_t *args, struct hres *r)
 {
 	struct hfn *h = table[idx];
-	if (__builtin_expect(h->gl && !gl_thread_has_ctx && atomic_load_explicit(&gl_last_context, memory_order_relaxed), 0)) {
-		if (CGLGetCurrentContext()) gl_thread_has_ctx = 1;
-		else gl_adopt_context(h->name);
+	if (__builtin_expect(h->gl && !(m32_telltale_mode && gl_thread_has_ctx) && atomic_load_explicit(&gl_last_context, memory_order_relaxed), 0)) {
+		if (CGLGetCurrentContext()) {
+			if (m32_telltale_mode) gl_thread_has_ctx = 1;
+		} else {
+			gl_adopt_context(h->name);
+		}
 	}
 	if (__builtin_expect(m32_gl_batch_pending && h->gl && !h->batch_ok, 0)) {
 		m32_gl_flush_batch();

@@ -9,9 +9,8 @@
 	.text
 	.globl _t_start, _t_end, _t_call32, _t_hostcall32
 	.globl _t_cs32, _t_ds32, _t_tsd_off, _t_dispatch
-	.globl _g32_tolower, _g32_toupper, _g32_memcmp, _g32_memcpy, _g32_memset, _g32_memmove
-	.globl _g32_strlen, _g32_strcmp, _g32_strncmp, _g32_strchr, _g32_strcpy, _g32_fpclassifyf
-	.globl _g32_sinf, _g32_cosf, _g32_sqrtf, _g32_fabsf, _g32_floorf, _g32_ceilf, _g32_atan2f
+	.globl _g32_tolower, _g32_toupper, _g32_strlen, _g32_strcmp
+	.globl _g32_strncmp, _g32_strchr, _g32_strcpy, _g32_fpclassifyf
 	.p2align 4
 _t_start:
 
@@ -149,7 +148,9 @@ hostret32_pop4:
 	add  $4, %esp
 	ret  $4
 
-# ---- Fast 32-bit in-guest libc/math routines (zero 32->64 mode switch) ------
+# ---- Fast 32-bit in-guest scalar/string routines (zero 32->64 mode switch) --
+# Bulk memcpy/memmove/memset/memcmp and x87 math stay on hostcalls so large
+# buffers and libm use native SIMD/FP instead of slow Rosetta 2 emulation.
 	.p2align 4
 _g32_tolower:
 	movl 4(%esp), %eax
@@ -167,79 +168,6 @@ _g32_toupper:
 	jae  1f
 	subl $32, %eax
 1:	ret
-
-	.p2align 4
-_g32_memcmp:
-	pushl %esi
-	pushl %edi
-	movl 12(%esp), %esi
-	movl 16(%esp), %edi
-	movl 20(%esp), %ecx
-	movl %ecx, %edx
-	shrl $2, %ecx
-	jz   2f
-1:	movl (%esi), %eax
-	cmpl (%edi), %eax
-	jne  4f
-	addl $4, %esi
-	addl $4, %edi
-	decl %ecx
-	jnz  1b
-2:	andl $3, %edx
-	jz   5f
-	movl %edx, %ecx
-	jmp  3f
-4:	movl $4, %ecx
-3:	movzbl (%esi), %eax
-	movzbl (%edi), %edx
-	subl %edx, %eax
-	jnz  6f
-	incl %esi
-	incl %edi
-	decl %ecx
-	jnz  3b
-5:	xorl %eax, %eax
-6:	popl %edi
-	popl %esi
-	ret
-
-	.p2align 4
-_g32_memcpy:
-	pushl %esi
-	pushl %edi
-	movl 12(%esp), %edi
-	movl 16(%esp), %esi
-	movl 20(%esp), %ecx
-	movl %edi, %eax
-	movl %ecx, %edx
-	shrl $2, %ecx
-	cld
-	rep  movsl
-	movl %edx, %ecx
-	andl $3, %ecx
-	rep  movsb
-	popl %edi
-	popl %esi
-	ret
-
-	.p2align 4
-_g32_memset:
-	pushl %edi
-	movl 8(%esp), %edi
-	movzbl 12(%esp), %eax
-	imull $0x01010101, %eax, %eax
-	movl 16(%esp), %ecx
-	movl %edi, %edx
-	pushl %ecx
-	shrl $2, %ecx
-	cld
-	rep  stosl
-	popl %ecx
-	andl $3, %ecx
-	rep  stosb
-	movl %edx, %eax
-	popl %edi
-	ret
 
 	.p2align 4
 _g32_strlen:
@@ -290,123 +218,6 @@ _g32_fpclassifyf:
 3:	movl $4, %eax
 	ret
 4:	movl $2, %eax
-	ret
-
-	.p2align 4
-_g32_sinf:
-	flds 4(%esp)
-	fsin
-	fnstsw %ax
-	testb $4, %ah
-	jnz  1f
-	ret
-1:	fldpi
-	fadd %st(0), %st(0)
-	fxch %st(1)
-2:	fprem1
-	fnstsw %ax
-	testb $4, %ah
-	jnz  2b
-	fstp %st(1)
-	fsin
-	ret
-
-	.p2align 4
-_g32_cosf:
-	flds 4(%esp)
-	fcos
-	fnstsw %ax
-	testb $4, %ah
-	jnz  1f
-	ret
-1:	fldpi
-	fadd %st(0), %st(0)
-	fxch %st(1)
-2:	fprem1
-	fnstsw %ax
-	testb $4, %ah
-	jnz  2b
-	fstp %st(1)
-	fcos
-	ret
-
-	.p2align 4
-_g32_sqrtf:
-	flds 4(%esp)
-	fsqrt
-	ret
-
-	.p2align 4
-_g32_fabsf:
-	flds 4(%esp)
-	fabs
-	ret
-
-	.p2align 4
-_g32_floorf:
-	subl $8, %esp
-	fnstcw (%esp)
-	movzwl (%esp), %eax
-	andw $0xf3ff, %ax
-	orw  $0x0400, %ax
-	movw %ax, 4(%esp)
-	fldcw 4(%esp)
-	flds 12(%esp)
-	frndint
-	fldcw (%esp)
-	addl $8, %esp
-	ret
-
-	.p2align 4
-_g32_ceilf:
-	subl $8, %esp
-	fnstcw (%esp)
-	movzwl (%esp), %eax
-	andw $0xf3ff, %ax
-	orw  $0x0800, %ax
-	movw %ax, 4(%esp)
-	fldcw 4(%esp)
-	flds 12(%esp)
-	frndint
-	fldcw (%esp)
-	addl $8, %esp
-	ret
-
-	.p2align 4
-_g32_atan2f:
-	flds 4(%esp)
-	flds 8(%esp)
-	fpatan
-	ret
-
-	.p2align 4
-_g32_memmove:
-	pushl %esi
-	pushl %edi
-	movl 12(%esp), %edi
-	movl 16(%esp), %esi
-	movl 20(%esp), %ecx
-	movl %edi, %eax
-	testl %ecx, %ecx
-	jz   2f
-	cmpl %esi, %edi
-	je   2f
-	jb   1f
-	leal -1(%esi,%ecx), %esi
-	leal -1(%edi,%ecx), %edi
-	std
-	rep  movsb
-	cld
-	jmp  2f
-1:	movl %ecx, %edx
-	shrl $2, %ecx
-	cld
-	rep  movsl
-	movl %edx, %ecx
-	andl $3, %ecx
-	rep  movsb
-2:	popl %edi
-	popl %esi
 	ret
 
 	.p2align 4

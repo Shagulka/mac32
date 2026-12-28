@@ -63,7 +63,7 @@ app: mac32 guest
 	  '<key>CFBundleName</key><string>mac32</string>' \
 	  '<key>CFBundleExecutable</key><string>mac32</string>' \
 	  '<key>CFBundlePackageType</key><string>APPL</string>' \
-	  '<key>NSHighResolutionCapable</key><true/>' \
+	  '<key>NSHighResolutionCapable</key><false/>' \
 	  '<key>CFBundleDisplayName</key><string>mac32</string>' \
 	  '<key>CFBundleShortVersionString</key><string>$(VERSION)</string>' \
 	  '<key>CFBundleVersion</key><string>$(VERSION)</string>' \

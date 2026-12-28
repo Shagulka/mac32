@@ -237,8 +237,8 @@ static void t_NSMouseInRect(uint32_t *args, struct hres *r)
 static int w_CGSetLocalEventsSuppressionInterval(double s) { return CGSetLocalEventsSuppressionInterval(s); }
 static int w_CGEventSourceKeyState(int st, uint32_t key)
 {
-	extern int m32_is_key_down(uint32_t cg_keycode);
-	return m32_is_key_down(key) || CGEventSourceKeyState(st, (CGKeyCode)key);
+	if (m32_telltale_mode && m32_is_key_down(key)) return 1;
+	return CGEventSourceKeyState(st, (CGKeyCode)key);
 }
 static void t_HideMenuBar(uint32_t *args, struct hres *r) { (void)args; (void)r; [NSMenu setMenuBarVisible:NO]; }
 static void t_ShowMenuBar(uint32_t *args, struct hres *r) { (void)args; (void)r; [NSMenu setMenuBarVisible:YES]; }
@@ -290,9 +290,10 @@ extern CFDictionaryRef CGDisplayBestModeForParameters(CGDirectDisplayID, size_t,
 extern CGError CGGetDisplayTransferByFormula(CGDirectDisplayID, CGGammaValue *, CGGammaValue *, CGGammaValue *,
 					     CGGammaValue *, CGGammaValue *, CGGammaValue *, CGGammaValue *,
 					     CGGammaValue *, CGGammaValue *);
+extern CGError CGDisplaySwitchToMode(CGDirectDisplayID, CFDictionaryRef);
 static CFDictionaryRef w_CGDisplayBestModeForParameters(uint32_t d, uint32_t bpp, uint32_t w, uint32_t h, boolean_t *exact)
 {
-	(void)d;
+	if (!m32_telltale_mode) return CGDisplayBestModeForParameters(d, bpp, w, h, exact);
 	// Always honor the exact resolution requested by the game rather than letting
 	// deprecated CGDisplayBestModeForParameters snap to a 2x Retina mode (which
 	// would mismatch the game's glViewport and shrink rendering to 1/4 of the frame).
@@ -312,6 +313,10 @@ static CFDictionaryRef w_CGDisplayBestModeForParameters(uint32_t d, uint32_t bpp
 }
 static void t_CGDisplaySwitchToMode(uint32_t *args, struct hres *r)
 {
+	if (!m32_telltale_mode) {
+		RET(CGDisplaySwitchToMode(A(0), hobj_unwrap(A(1))));
+		return;
+	}
 	NSDictionary *d = hobj_unwrap(A(1));
 	if ([d isKindOfClass:[NSDictionary class]]) {
 		int w = [d[@"Width"] intValue];
@@ -323,7 +328,7 @@ static void t_CGDisplaySwitchToMode(uint32_t *args, struct hres *r)
 static void t_CGReleaseDisplays(uint32_t *args, struct hres *r)
 {
 	(void)args;
-	m32_fs_exit();
+	if (m32_fs_is_active()) m32_fs_exit();
 	RET(0);
 }
 static void t_nsvErr(uint32_t *args, struct hres *r) { (void)args; RET(-35); }

@@ -628,7 +628,7 @@ static void call_host(id target, Class super_cls, SEL hsel, const char *selname,
 		gl_note_context(CGLGetCurrentContext());
 		return;
 	}
-	if (!strcmp(selname, "initWithAttributes:") && [target isKindOfClass:[NSOpenGLPixelFormat class]] && ga[0]) {
+	if (m32_telltale_mode && !strcmp(selname, "initWithAttributes:") && [target isKindOfClass:[NSOpenGLPixelFormat class]] && ga[0]) {
 		const uint32_t *src = G2H(ga[0]);
 		NSOpenGLPixelFormatAttribute clean[128];
 		int i = 0, k = 0, stripped = 0, has_norec = 0, had_fs = 0;
@@ -654,7 +654,7 @@ static void call_host(id target, Class super_cls, SEL hsel, const char *selname,
 		r->rax = objc_wrap(res);
 		return;
 	}
-	if (!strcmp(selname, "initWithFormat:shareContext:") && [target isKindOfClass:[NSOpenGLContext class]]) {
+	if (m32_telltale_mode && !strcmp(selname, "initWithFormat:shareContext:") && [target isKindOfClass:[NSOpenGLContext class]]) {
 		NSOpenGLPixelFormat *fmt = objc_unwrap(ga[0]);
 		NSOpenGLContext *share = objc_unwrap(ga[1]);
 		NSOpenGLContext *ctx = [(NSOpenGLContext *)target initWithFormat:fmt shareContext:share];
@@ -671,17 +671,17 @@ static void call_host(id target, Class super_cls, SEL hsel, const char *selname,
 		r->rax = objc_wrap(ctx);
 		return;
 	}
-	if (!strcmp(selname, "setFullScreen") && [target isKindOfClass:[NSOpenGLContext class]]) {
+	if (m32_telltale_mode && !strcmp(selname, "setFullScreen") && [target isKindOfClass:[NSOpenGLContext class]]) {
 		m32_fs_enter(target);
 		return;
 	}
-	if (!strcmp(selname, "clearDrawable") && [target isKindOfClass:[NSOpenGLContext class]]) {
+	if (m32_telltale_mode && !strcmp(selname, "clearDrawable") && [target isKindOfClass:[NSOpenGLContext class]]) {
 		int was_fs = m32_fs_is_ctx(target);
 		[(NSOpenGLContext *)target clearDrawable];
 		if (was_fs) m32_fs_exit();
 		return;
 	}
-	if (!strcmp(selname, "flushBuffer") && [target isKindOfClass:[NSOpenGLContext class]]) {
+	if ((m32_telltale_mode || m32_metal_wants_present()) && !strcmp(selname, "flushBuffer") && [target isKindOfClass:[NSOpenGLContext class]]) {
 		m32_metal_present_nsgl(target);
 		return;
 	}
@@ -776,7 +776,7 @@ static void call_host(id target, Class super_cls, SEL hsel, const char *selname,
 		ret_h2g(rt, rv, r, sret);
 	}
 	[inv release];
-	if (r->rax && (!strcmp(selname, "charactersIgnoringModifiers") || !strcmp(selname, "characters")) &&
+	if (m32_telltale_mode && r->rax && (!strcmp(selname, "charactersIgnoringModifiers") || !strcmp(selname, "characters")) &&
 	    [target isKindOfClass:[NSEvent class]]) {
 		NSEvent *kev = (NSEvent *)target;
 		if (kev.type == NSEventTypeKeyDown || kev.type == NSEventTypeKeyUp) {
@@ -804,7 +804,7 @@ static void call_host(id target, Class super_cls, SEL hsel, const char *selname,
 			}
 		}
 	}
-	if (!strcmp(selname, "nextEventMatchingMask:untilDate:inMode:dequeue:") && r->rax) {
+	if ((m32_telltale_mode || m32_metal_wants_present()) && !strcmp(selname, "nextEventMatchingMask:untilDate:inMode:dequeue:") && r->rax) {
 		if (m32_metal_handle_event(objc_unwrap((g32)r->rax))) r->rax = 0;
 	}
 	sync_nsapp();
@@ -1092,7 +1092,7 @@ static void msgsend(uint32_t *a, struct hres *r, int kind)
 		// Entering FullScreenMessageLoop there blocks NSDisplayCycle forever so the
 		// fullscreen NSWindow never commits to WindowServer (stuck at onscr=0, 0x0).
 		// Deferring DoGLFullScreen to the next main runloop turn lets display finish first.
-		if (!strcmp(sel, "DoGLFullScreen") && !sret && !classmethod) {
+		if (m32_telltale_mode && !strcmp(sel, "DoGLFullScreen") && !sret && !classmethod) {
 			static int fs_defer_busy = 0;
 			if (fs_defer_busy) { r->rax = 1; return; }
 			fs_defer_busy = 1;
@@ -1957,6 +1957,11 @@ void mac32_early_app(void)
 		if ([h isSubclassOfClass:[NSApplication class]]) c = h;
 	}
 	if (!c || ![c isSubclassOfClass:[NSApplication class]]) c = [NSApplication class];
+	if (m32_telltale_mode) {
+		// Opt only Telltale games into native Retina backing while keeping Mac32.app
+		// NSHighResolutionCapable=false for all other 32-bit apps.
+		[[NSUserDefaults standardUserDefaults] registerDefaults:@{@"AppleMagnifiedMode": @NO}];
+	}
 	[c sharedApplication];
 	[NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
 	LOG("objc: NSApp is a %s\n", class_getName(object_getClass(NSApp)));

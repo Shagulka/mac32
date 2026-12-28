@@ -8,6 +8,7 @@
 #include <string.h>
 #include <pthread.h>
 #include "thunks.h"
+#include "metal_present.h"
 
 // array of 32-bit guest pointers -> host array
 static const void **ptrs(g32 arr, int n)
@@ -494,7 +495,11 @@ static struct hfn h_glBlendFunc_ui = R("_glBlendFunc", t_glBlendFunc_ui);
 static struct hfn h_glBlendFuncSeparate_ui = R("_glBlendFuncSeparate", t_glBlendFuncSeparate_ui);
 static struct hfn h_glColorMask_ui = R("_glColorMask", t_glColorMask_ui);
 
-// Safe GL state shadow cache (deduplicates redundant calls before GLEngine/OpenGLMT)
+// Safe GL state shadow cache (Telltale-only; disabled inside display lists and
+// invalidated across glNewList/glEndList/glCallList/glCallLists/glPopAttrib)
+static int     s_in_dlist = 0;
+static inline int gl_cache_on(void) { return m32_telltale_mode && !s_in_dlist; }
+
 static GLuint  s_cur_prog = 0xffffffffu;
 static GLuint  s_cur_vao  = 0xffffffffu;
 static GLenum  s_cur_active_tex = 0;
@@ -1080,7 +1085,7 @@ static void f_glDrawArrays(uint32_t *a, struct hres *r) { (void)r; glDrawArrays(
 static void f_glBindTexture(uint32_t *a, struct hres *r)
 {
 	(void)r;
-	if (a[0] == GL_TEXTURE_2D && s_cur_active_tex >= GL_TEXTURE0) {
+	if (gl_cache_on() && a[0] == GL_TEXTURE_2D && s_cur_active_tex >= GL_TEXTURE0) {
 		unsigned u = s_cur_active_tex - GL_TEXTURE0;
 		if (u < 16) {
 			if (s_cur_tex2d_valid[u] && s_cur_tex2d[u] == a[1]) return;
@@ -1099,18 +1104,20 @@ static void f_glDeleteTextures(uint32_t *a, struct hres *r)
 static void f_glActiveTexture(uint32_t *a, struct hres *r)
 {
 	(void)r;
-	if (s_cur_active_tex == a[0]) return;
-	s_cur_active_tex = a[0];
+	if (gl_cache_on()) {
+		if (s_cur_active_tex == a[0]) return;
+		s_cur_active_tex = a[0];
+	}
 	glActiveTexture(a[0]);
 }
 static void f_glBindBuffer(uint32_t *a, struct hres *r)
 {
 	(void)r;
 	int ti = buf_target_idx(a[0]);
-	if (ti == 1 && s_cur_vao > 0 && s_cur_vao < BATCH_VAO_MAX) {
+	if (m32_telltale_mode && ti == 1 && s_cur_vao > 0 && s_cur_vao < BATCH_VAO_MAX) {
 		s_vao_ibo[s_cur_vao] = a[1];
 	}
-	if (ti >= 0) {
+	if (gl_cache_on() && ti >= 0) {
 		if (s_bound_buf_valid[ti] && s_bound_buf[ti] == a[1]) return;
 		s_bound_buf[ti] = a[1];
 		s_bound_buf_valid[ti] = 1;
@@ -1124,15 +1131,17 @@ static void f_glBufferData(uint32_t *a, struct hres *r)
 	if (m) {
 		m->buf_size = a[1];
 		m->has_buf_size = 1;
-		batch_invalidate_buf(m->buf);
-		if (a[0] == GL_ELEMENT_ARRAY_BUFFER) {
-			free(m->ibo_copy); m->ibo_copy = NULL; m->ibo_bytes = 0;
-			if (a[1] > 0 && a[1] <= 524288) {
-				m->ibo_copy = malloc(a[1]);
-				if (m->ibo_copy) {
-					m->ibo_bytes = a[1];
-					if (a[2]) memcpy(m->ibo_copy, G2H(a[2]), a[1]);
-					else memset(m->ibo_copy, 0, a[1]);
+		if (m32_telltale_mode) {
+			batch_invalidate_buf(m->buf);
+			if (a[0] == GL_ELEMENT_ARRAY_BUFFER) {
+				free(m->ibo_copy); m->ibo_copy = NULL; m->ibo_bytes = 0;
+				if (a[1] > 0 && a[1] <= 524288) {
+					m->ibo_copy = malloc(a[1]);
+					if (m->ibo_copy) {
+						m->ibo_bytes = a[1];
+						if (a[2]) memcpy(m->ibo_copy, G2H(a[2]), a[1]);
+						else memset(m->ibo_copy, 0, a[1]);
+					}
 				}
 			}
 		}
@@ -1142,7 +1151,7 @@ static void f_glBufferData(uint32_t *a, struct hres *r)
 static void f_glBufferSubData(uint32_t *a, struct hres *r)
 {
 	(void)r;
-	if (a[3]) {
+	if (m32_telltale_mode && a[3]) {
 		struct mapping *m = mapping_for(a[0], 0);
 		if (m) {
 			if (a[0] == GL_ELEMENT_ARRAY_BUFFER && m->ibo_copy && (uint64_t)a[1] + (uint64_t)a[2] <= m->ibo_bytes)
@@ -1164,10 +1173,12 @@ static void f_glBufferParameteriAPPLE(uint32_t *a, struct hres *r)
 static void f_glBindVertexArrayAPPLE(uint32_t *a, struct hres *r)
 {
 	(void)r;
-	if (s_cur_vao == a[0]) return;
-	s_cur_vao = a[0];
-	// VAO changes ELEMENT_ARRAY_BUFFER binding
-	s_bound_buf_valid[1] = 0;
+	if (gl_cache_on() && s_cur_vao == a[0]) return;
+	if (m32_telltale_mode) {
+		s_cur_vao = a[0];
+		// VAO changes ELEMENT_ARRAY_BUFFER binding
+		s_bound_buf_valid[1] = 0;
+	}
 	glBindVertexArrayAPPLE(a[0]);
 }
 static void f_glDeleteVertexArraysAPPLE(uint32_t *a, struct hres *r)
@@ -1175,38 +1186,46 @@ static void f_glDeleteVertexArraysAPPLE(uint32_t *a, struct hres *r)
 	(void)r;
 	GLsizei n = (GLsizei)a[0];
 	const GLuint *ids = (const GLuint *)G2H(a[1]);
-	for (GLsizei i = 0; i < n; i++) batch_free_vao(ids[i]);
-	s_cur_vao = 0xffffffffu;
+	if (m32_telltale_mode) {
+		for (GLsizei i = 0; i < n; i++) batch_free_vao(ids[i]);
+		s_cur_vao = 0xffffffffu;
+	}
 	glDeleteVertexArraysAPPLE(n, ids);
 }
 static void f_glEnable(uint32_t *a, struct hres *r)
 {
 	(void)r;
-	int sl = cap_slot(a[0]);
-	if (sl >= 0) {
-		if (s_cur_cap[sl] == 1) return;
-		s_cur_cap[sl] = 1;
+	if (gl_cache_on()) {
+		int sl = cap_slot(a[0]);
+		if (sl >= 0) {
+			if (s_cur_cap[sl] == 1) return;
+			s_cur_cap[sl] = 1;
+		}
 	}
 	glEnable(a[0]);
 }
 static void f_glDisable(uint32_t *a, struct hres *r)
 {
 	(void)r;
-	int sl = cap_slot(a[0]);
-	if (sl >= 0) {
-		if (s_cur_cap[sl] == 0) return;
-		s_cur_cap[sl] = 0;
+	if (gl_cache_on()) {
+		int sl = cap_slot(a[0]);
+		if (sl >= 0) {
+			if (s_cur_cap[sl] == 0) return;
+			s_cur_cap[sl] = 0;
+		}
 	}
 	glDisable(a[0]);
 }
 static void f_glUseProgram(uint32_t *a, struct hres *r)
 {
 	(void)r;
-	if (s_cur_prog == a[0]) return;
-	s_cur_prog = a[0];
-	s_bprog = (a[0] < BATCH_SH_MAX && s_bprogs[a[0]].ready) ? &s_bprogs[a[0]] : NULL;
-	s_pV37_valid = 0; s_pV37_dirty = 0;
-	s_pV52_valid = 0; s_pV52_dirty = 0;
+	if (gl_cache_on() && s_cur_prog == a[0]) return;
+	if (m32_telltale_mode) {
+		s_cur_prog = a[0];
+		s_bprog = (a[0] < BATCH_SH_MAX && s_bprogs[a[0]].ready) ? &s_bprogs[a[0]] : NULL;
+		s_pV37_valid = 0; s_pV37_dirty = 0;
+		s_pV52_valid = 0; s_pV52_dirty = 0;
+	}
 	glUseProgram(a[0]);
 }
 static void f_glUniform4fv(uint32_t *a, struct hres *r)
@@ -1250,16 +1269,20 @@ static void f_glViewport(uint32_t *a, struct hres *r)
 {
 	(void)r;
 	GLint x = (GLint)a[0], y = (GLint)a[1], w = (GLint)a[2], h = (GLint)a[3];
-	if (s_cur_vp_valid && s_cur_vp[0] == x && s_cur_vp[1] == y && s_cur_vp[2] == w && s_cur_vp[3] == h) return;
-	s_cur_vp[0] = x; s_cur_vp[1] = y; s_cur_vp[2] = w; s_cur_vp[3] = h; s_cur_vp_valid = 1;
+	if (gl_cache_on()) {
+		if (s_cur_vp_valid && s_cur_vp[0] == x && s_cur_vp[1] == y && s_cur_vp[2] == w && s_cur_vp[3] == h) return;
+		s_cur_vp[0] = x; s_cur_vp[1] = y; s_cur_vp[2] = w; s_cur_vp[3] = h; s_cur_vp_valid = 1;
+	}
 	glViewport(x, y, (GLsizei)w, (GLsizei)h);
 }
 static void f_glScissor(uint32_t *a, struct hres *r)
 {
 	(void)r;
 	GLint x = (GLint)a[0], y = (GLint)a[1], w = (GLint)a[2], h = (GLint)a[3];
-	if (s_cur_sc_valid && s_cur_sc[0] == x && s_cur_sc[1] == y && s_cur_sc[2] == w && s_cur_sc[3] == h) return;
-	s_cur_sc[0] = x; s_cur_sc[1] = y; s_cur_sc[2] = w; s_cur_sc[3] = h; s_cur_sc_valid = 1;
+	if (gl_cache_on()) {
+		if (s_cur_sc_valid && s_cur_sc[0] == x && s_cur_sc[1] == y && s_cur_sc[2] == w && s_cur_sc[3] == h) return;
+		s_cur_sc[0] = x; s_cur_sc[1] = y; s_cur_sc[2] = w; s_cur_sc[3] = h; s_cur_sc_valid = 1;
+	}
 	glScissor(x, y, (GLsizei)w, (GLsizei)h);
 }
 static void f_glDepthRange(uint32_t *a, struct hres *r)
@@ -1268,44 +1291,56 @@ static void f_glDepthRange(uint32_t *a, struct hres *r)
 	double n, f;
 	memcpy(&n, &a[0], 8);
 	memcpy(&f, &a[2], 8);
-	if (s_cur_dr_valid && s_cur_dr_n == n && s_cur_dr_f == f) return;
-	s_cur_dr_n = n; s_cur_dr_f = f; s_cur_dr_valid = 1;
+	if (gl_cache_on()) {
+		if (s_cur_dr_valid && s_cur_dr_n == n && s_cur_dr_f == f) return;
+		s_cur_dr_n = n; s_cur_dr_f = f; s_cur_dr_valid = 1;
+	}
 	glDepthRange(n, f);
 }
 static void f_glDepthMask(uint32_t *a, struct hres *r)
 {
 	(void)r;
 	int m = (a[0] != 0);
-	if (s_cur_dmask == m) return;
-	s_cur_dmask = m;
+	if (gl_cache_on()) {
+		if (s_cur_dmask == m) return;
+		s_cur_dmask = m;
+	}
 	glDepthMask((GLboolean)m);
 }
 static void f_glDepthFunc(uint32_t *a, struct hres *r)
 {
 	(void)r;
-	if (s_cur_dfunc == a[0]) return;
-	s_cur_dfunc = a[0];
+	if (gl_cache_on()) {
+		if (s_cur_dfunc == a[0]) return;
+		s_cur_dfunc = a[0];
+	}
 	glDepthFunc(a[0]);
 }
 static void f_glCullFace(uint32_t *a, struct hres *r)
 {
 	(void)r;
-	if (s_cur_cface == a[0]) return;
-	s_cur_cface = a[0];
+	if (gl_cache_on()) {
+		if (s_cur_cface == a[0]) return;
+		s_cur_cface = a[0];
+	}
 	glCullFace(a[0]);
 }
 static void f_glFrontFace(uint32_t *a, struct hres *r)
 {
 	(void)r;
-	if (s_cur_fface == a[0]) return;
-	s_cur_fface = a[0];
+	if (gl_cache_on()) {
+		if (s_cur_fface == a[0]) return;
+		s_cur_fface = a[0];
+	}
 	glFrontFace(a[0]);
 }
 static void f_glStencilMask(uint32_t *a, struct hres *r)
 {
 	(void)r;
-	if (s_cur_smask_valid && s_cur_smask == a[0]) return;
-	s_cur_smask = a[0]; s_cur_smask_valid = 1;
+	if (gl_cache_on()) {
+		if (s_cur_smask_valid && s_cur_smask == a[0]) return;
+		s_cur_smask = a[0]; s_cur_smask_valid = 1;
+	}
 	glStencilMask(a[0]);
 }
 static void f_glClear(uint32_t *a, struct hres *r) { (void)r; glClear(a[0]); }
@@ -1329,6 +1364,40 @@ static void f_glPopAttrib(uint32_t *a, struct hres *r)
 	m32_gl_invalidate_state_cache();
 	glPopAttrib();
 }
+static void f_glPopClientAttrib(uint32_t *a, struct hres *r)
+{
+	(void)a; (void)r;
+	m32_gl_invalidate_state_cache();
+	glPopClientAttrib();
+}
+static void f_glNewList(uint32_t *a, struct hres *r)
+{
+	(void)r;
+	m32_gl_invalidate_state_cache();
+	s_in_dlist = 1;
+	glNewList(a[0], a[1]);
+}
+static void f_glEndList(uint32_t *a, struct hres *r)
+{
+	(void)a; (void)r;
+	glEndList();
+	s_in_dlist = 0;
+	m32_gl_invalidate_state_cache();
+}
+static void f_glCallList(uint32_t *a, struct hres *r)
+{
+	(void)r;
+	if (m32_gl_batch_pending) m32_gl_flush_batch();
+	glCallList(a[0]);
+	m32_gl_invalidate_state_cache();
+}
+static void f_glCallLists(uint32_t *a, struct hres *r)
+{
+	(void)r;
+	if (m32_gl_batch_pending) m32_gl_flush_batch();
+	glCallLists((GLsizei)a[0], a[1], a[2] ? G2H(a[2]) : NULL);
+	m32_gl_invalidate_state_cache();
+}
 static void f_glBindFramebufferEXT(uint32_t *a, struct hres *r)
 {
 	(void)r;
@@ -1341,8 +1410,10 @@ static void f_glAlphaFunc(uint32_t *a, struct hres *r)
 {
 	(void)r;
 	float v; memcpy(&v, &a[1], 4);
-	if (s_cur_af_valid && s_cur_af_fn == a[0] && s_cur_af_ref == v) return;
-	s_cur_af_fn = a[0]; s_cur_af_ref = v; s_cur_af_valid = 1;
+	if (gl_cache_on()) {
+		if (s_cur_af_valid && s_cur_af_fn == a[0] && s_cur_af_ref == v) return;
+		s_cur_af_fn = a[0]; s_cur_af_ref = v; s_cur_af_valid = 1;
+	}
 	glAlphaFunc(a[0], v);
 }
 static void f_glBlendEquation(uint32_t *a, struct hres *r) { (void)r; glBlendEquation(a[0]); }
@@ -1391,6 +1462,11 @@ static struct hfn gl_fast[] = {
 	R("_glClearColor", f_glClearColor),
 	R("_glClearDepth", f_glClearDepth),
 	R("_glPopAttrib", f_glPopAttrib),
+	R("_glPopClientAttrib", f_glPopClientAttrib),
+	R("_glNewList", f_glNewList),
+	R("_glEndList", f_glEndList),
+	R("_glCallList", f_glCallList),
+	R("_glCallLists", f_glCallLists),
 	R("_glAttachShader", f_glAttachShader), R("_glAttachObjectARB", f_glAttachShader),
 	R("_glLinkProgram", f_glLinkProgram), R("_glLinkProgramARB", f_glLinkProgram),
 	R("_glBindFramebufferEXT", f_glBindFramebufferEXT),

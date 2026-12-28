@@ -3,6 +3,12 @@
 #pragma once
 #include <stdint.h>
 
+// Enabled automatically when patches/telltale_engine.c fingerprints a Telltale Tool game.
+// Gates Telltale-specific overrides (F6-F9 hotkeys, GL state cache, Retina, kCGLCEMPEngine,
+// CGDisplaySwitchToMode / borderless fullscreen) so other 32-bit games stay untouched.
+extern int m32_telltale_mode;
+int  m32_metal_wants_present(void);
+
 // Fullscreen bridge (replaces broken legacy NSOpenGLContext setFullScreen / CGDisplaySwitchToMode)
 void m32_fs_set_requested_size(int w, int h);
 int  m32_fs_is_active(void);

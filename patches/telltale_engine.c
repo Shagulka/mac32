@@ -1038,7 +1038,9 @@ static int apply(struct image *img)
 	int sigs = (fn_get_state != 0) + (fn_get_backbuf_res != 0) + (sm_ctor != 0) + (rfx != 0);
 	if (sigs < 2) return 0; // Not a Telltale Tool executable
 
-	// 2. Enable universal Telltale GLSL PCF shadow fix + micro-draw foliage batcher
+	// 2. Enable Telltale runtime mode (hotkeys, Metal/Retina, GL cache, fullscreen bridge)
+	//    plus universal GLSL PCF shadow fix & micro-draw foliage batcher
+	m32_telltale_mode = 1;
 	m32_twd_shadow_fix = 1;
 	uint32_t want_sm = 1024;
 	const char *esm = getenv("MAC32_SHADOW_SIZE");
