@@ -480,7 +480,7 @@ static NSString *const kMetalShadersSource = @
 "    return float4(outColor, 1.0);\n"
 "}\n"
 "\n"
-"// 5. Crisp On-Screen Metal Performance HUD (5x7 Retina bitmap font, 4 lines, zero dependencies)\n"
+"// 5. Crisp On-Screen Metal Performance HUD (5x7 Retina font + live 128-frame frametime graph)\n"
 "struct HudUniforms {\n"
 "    float4 boxPx;      // x0, y0, x1, y1 in drawable pixels (top-left origin)\n"
 "    float2 screenPx;\n"
@@ -488,6 +488,12 @@ static NSString *const kMetalShadersSource = @
 "    uint   lineCount;\n"
 "    uint   lineLen[4];\n"
 "    uint   chars[64];  // 4 lines x 64 ASCII bytes packed 4 per uint\n"
+"    float4 graphBox;   // x0, y0, x1, y1 in local HUD box pixels\n"
+"    uint   graphCount; // 0..128 samples\n"
+"    uint   graphFlags; // bit0: recent stutter flash\n"
+"    float  cpuMsNorm;  // avg CPU ms / 50.0\n"
+"    float  gpuMsNorm;  // avg GPU ms / 50.0\n"
+"    uint   graphMs[32];// 128 bytes oldest->newest (bits 0..6: ms*2.5, bit 7: stutter)\n"
 "};\n"
 "struct HudVSOut {\n"
 "    float4 pos [[position]];\n"
@@ -562,8 +568,10 @@ static NSString *const kMetalShadersSource = @
 "    float2 q = abs(lp - sz * 0.5) - (sz * 0.5 - float2(rad));\n"
 "    float dist = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - rad;\n"
 "    if (dist > 0.5) discard_fragment();\n"
-"    float4 col = float4(0.05, 0.06, 0.08, 0.80);\n"
-"    if (dist > -1.2 * h.pxScale) col = float4(1.0, 1.0, 1.0, 0.18);\n"
+"    float4 col = float4(0.05, 0.06, 0.08, 0.82);\n"
+"    if (dist > -1.2 * h.pxScale) {\n"
+"        col = ((h.graphFlags & 1u) != 0u) ? float4(1.0, 0.28, 0.24, 0.72) : float4(1.0, 1.0, 1.0, 0.18);\n"
+"    }\n"
 "\n"
 "    float padX = 8.0 * h.pxScale;\n"
 "    float padY = 6.0 * h.pxScale;\n"
@@ -585,11 +593,52 @@ static NSString *const kMetalShadersSource = @
 "                    uint ch = (word >> ((idx & 3) * 8)) & 0xffu;\n"
 "                    uchar bits = glyph_row(ch, gy);\n"
 "                    if ((bits & (1u << (4 - gx))) != 0u) {\n"
-"                        if (line == 0)      col = float4(0.32, 0.94, 0.55, 1.0);\n"
+"                        if (line == 0)      col = ((h.graphFlags & 1u) != 0u) ? float4(1.0, 0.42, 0.34, 1.0) : float4(0.32, 0.94, 0.55, 1.0);\n"
 "                        else if (line == 1) col = float4(0.88, 0.91, 0.95, 0.96);\n"
 "                        else if (line == 2) col = float4(0.45, 0.86, 1.00, 1.0);\n"
 "                        else                col = float4(1.00, 0.80, 0.36, 1.0);\n"
 "                    }\n"
+"                }\n"
+"            }\n"
+"        }\n"
+"    }\n"
+"\n"
+"    // Live 128-frame frametime graph (0..50ms scale, 16.6ms & 33.3ms guides, stutter spikes in red)\n"
+"    if (h.graphBox.z > h.graphBox.x + 2.0 && h.graphBox.w > h.graphBox.y + 2.0 &&\n"
+"        lp.x >= h.graphBox.x && lp.x <= h.graphBox.z && lp.y >= h.graphBox.y && lp.y <= h.graphBox.w) {\n"
+"        float gw = h.graphBox.z - h.graphBox.x;\n"
+"        float gh = h.graphBox.w - h.graphBox.y;\n"
+"        float2 gp = lp - h.graphBox.xy;\n"
+"        col = float4(0.02, 0.025, 0.035, 0.90);\n"
+"        float bdr = h.pxScale;\n"
+"        if (gp.x < bdr || gp.x > gw - bdr || gp.y < bdr || gp.y > gh - bdr) {\n"
+"            col = float4(1.0, 1.0, 1.0, 0.16);\n"
+"        } else {\n"
+"            float u = clamp((gp.x - bdr) / max(gw - 2.0 * bdr, 1.0), 0.0, 0.9999);\n"
+"            float yNorm = 1.0 - clamp((gp.y - bdr) / max(gh - 2.0 * bdr, 1.0), 0.0, 1.0);\n"
+"            float pxNorm = h.pxScale / max(gh - 2.0 * bdr, 1.0);\n"
+"            // 16.67ms (60 FPS) & 33.33ms (30 FPS) horizontal guide lines\n"
+"            if (abs(yNorm - 0.3333) < pxNorm * 0.65) col = float4(0.24, 0.78, 0.45, 0.32);\n"
+"            if (abs(yNorm - 0.6667) < pxNorm * 0.65) col = float4(0.95, 0.72, 0.20, 0.32);\n"
+"            // Subtle cyan CPU-ms reference line\n"
+"            if (h.cpuMsNorm > 0.005 && abs(yNorm - clamp(h.cpuMsNorm, 0.0, 0.98)) < pxNorm * 0.65) {\n"
+"                if ((int(gp.x / (3.0 * h.pxScale)) & 1) == 0) col = float4(0.35, 0.85, 1.0, 0.50);\n"
+"            }\n"
+"            uint si = uint(u * 128.0);\n"
+"            uint startSlot = (h.graphCount < 128u) ? (128u - h.graphCount) : 0u;\n"
+"            if (si >= startSlot && h.graphCount > 0u) {\n"
+"                uint idx = si - startSlot;\n"
+"                uint word = h.graphMs[idx >> 2];\n"
+"                uint b = (word >> ((idx & 3u) * 8u)) & 0xffu;\n"
+"                float ms = float(b & 0x7fu) * 0.4;\n"
+"                bool stut = ((b & 0x80u) != 0u);\n"
+"                float hNorm = clamp(ms / 50.0, 0.02, 1.0);\n"
+"                float3 barRgb = (stut || ms >= 26.0) ? float3(1.00, 0.24, 0.24)\n"
+"                              : (ms >= 17.8)         ? float3(1.00, 0.78, 0.22)\n"
+"                                                     : float3(0.24, 0.92, 0.50);\n"
+"                if (yNorm <= hNorm) {\n"
+"                    float edge = (hNorm - yNorm < pxNorm * 1.6) ? 1.0 : (stut ? 0.52 : 0.30);\n"
+"                    col = float4(mix(col.rgb, barRgb, edge), 0.94);\n"
 "                }\n"
 "            }\n"
 "        }\n"
@@ -639,6 +688,12 @@ struct hud_uniforms {
 	uint32_t lineCount;
 	uint32_t lineLen[4];
 	uint32_t chars[64];
+	float graphBox[4];
+	uint32_t graphCount;
+	uint32_t graphFlags;
+	float cpuMsNorm;
+	float gpuMsNorm;
+	uint32_t graphMs[32];
 };
 
 struct present_uniforms {
@@ -735,7 +790,7 @@ static int g_pyr_w[3] = { 0, 0, 0 }, g_pyr_h[3] = { 0, 0, 0 };
 static int g_hist_idx = 0;
 static int g_has_prev = 0;
 
-// On-screen Metal HUD text state (protected by g_hud_lk)
+// On-screen Metal HUD text, frametime graph & telemetry state (protected by g_hud_lk)
 static char g_hud_line0[64] = "METAL READY";
 static char g_hud_line1[64] = "";
 static char g_hud_line2[64] = "";
@@ -744,6 +799,95 @@ static double g_hud_notch_px = 0.0;
 static double g_hud_scale = 2.0;
 static int g_tel_inflight = 0;
 static uint64_t g_tel_last_ns = 0;
+
+// System telemetry values updated off-thread (1 Hz) + per-frame CPU/GPU ms & stutter history
+static int    g_tel_cpu_pct = -1;
+static int    g_tel_gpu_pct = -1;
+static double g_tel_used_gb = 0.0;
+static double g_tel_tot_gb  = 0.0;
+static double g_tel_app_gb  = 0.0;
+static double g_hud_cpu_ms  = 0.0;
+static double g_hud_gpu_comp_ms = 0.0;
+static double g_hud_gpu_pres_ms = 0.0;
+static uint64_t g_prev_thread_cpu_ns = 0;
+
+#define FT_HIST_N 128
+static float    g_ft_ring[FT_HIST_N];
+static uint8_t  g_ft_packed[FT_HIST_N]; // bits 0..6: clamp(ms*2.5, 1, 127), bit 7: stutter
+static uint32_t g_ft_head = 0;
+static uint32_t g_ft_count = 0;
+static uint64_t g_ft_total = 0;
+static uint64_t g_ft_prev_ns = 0;
+static double   g_ft_ema_ms = 16.67;
+static uint32_t g_stutter_total = 0;
+static uint64_t g_stutter_last_ns = 0;
+static float    g_stutter_last_ms = 0.0f;
+
+static void record_gpu_compute_ms(double ms)
+{
+	if (ms <= 0.0 || ms > 200.0) return;
+	pthread_mutex_lock(&g_hud_lk);
+	g_hud_gpu_comp_ms = (g_hud_gpu_comp_ms < 0.01) ? ms : (g_hud_gpu_comp_ms * 0.85 + ms * 0.15);
+	pthread_mutex_unlock(&g_hud_lk);
+}
+
+static void record_gpu_present_ms(double ms)
+{
+	if (ms <= 0.0 || ms > 200.0) return;
+	pthread_mutex_lock(&g_hud_lk);
+	g_hud_gpu_pres_ms = (g_hud_gpu_pres_ms < 0.01) ? ms : (g_hud_gpu_pres_ms * 0.85 + ms * 0.15);
+	pthread_mutex_unlock(&g_hud_lk);
+}
+
+static void record_frame_telemetry(uint64_t now)
+{
+	// Measure render-thread CPU time per frame (excludes sleep/idle time)
+	uint64_t cns = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
+	double cpuMs = -1.0;
+	if (g_prev_thread_cpu_ns > 0 && cns >= g_prev_thread_cpu_ns) {
+		double d = (double)(cns - g_prev_thread_cpu_ns) * 1e-6;
+		if (d >= 0.0 && d < 200.0) cpuMs = d;
+	}
+	g_prev_thread_cpu_ns = cns;
+
+	double fms = -1.0;
+	if (g_ft_prev_ns > 0 && now > g_ft_prev_ns) {
+		double d = (double)(now - g_ft_prev_ns) * 1e-6;
+		if (d >= 0.5 && d < 500.0) fms = d; // ignore alt-tab/focus pauses >= 500ms
+	}
+	g_ft_prev_ns = now;
+	if (fms < 0.0 && cpuMs < 0.0) return;
+
+	pthread_mutex_lock(&g_hud_lk);
+	if (cpuMs >= 0.0) {
+		g_hud_cpu_ms = (g_hud_cpu_ms < 0.01) ? cpuMs : (g_hud_cpu_ms * 0.85 + cpuMs * 0.15);
+	}
+	if (fms >= 0.0) {
+		g_ft_total++;
+		int isStut = 0;
+		if (g_ft_total > 30) {
+			if ((fms > 25.0 && fms > g_ft_ema_ms * 1.55) || fms > 50.0) {
+				isStut = 1;
+				g_stutter_total++;
+				g_stutter_last_ns = now;
+				g_stutter_last_ms = (float)fms;
+			}
+			// Keep EMA anchored to steady frames so a spike doesn't hide the next spike
+			double clamped = fms > g_ft_ema_ms * 2.0 ? g_ft_ema_ms * 2.0 : fms;
+			g_ft_ema_ms = g_ft_ema_ms * 0.92 + clamped * 0.08;
+		} else {
+			g_ft_ema_ms = (g_ft_total == 1) ? fms : (g_ft_ema_ms * 0.8 + fms * 0.2);
+		}
+		int q = (int)llround(fms * 2.5);
+		if (q < 1) q = 1;
+		if (q > 127) q = 127;
+		g_ft_ring[g_ft_head]   = (float)fms;
+		g_ft_packed[g_ft_head] = (uint8_t)q | (isStut ? 0x80u : 0u);
+		g_ft_head = (g_ft_head + 1u) & (FT_HIST_N - 1u);
+		if (g_ft_count < FT_HIST_N) g_ft_count++;
+	}
+	pthread_mutex_unlock(&g_hud_lk);
+}
 
 // Live physical key state table (replaces TCC-blocked CGEventSourceKeyState on macOS 15+)
 static uint8_t g_key_down[256];
@@ -1325,10 +1469,13 @@ static int encode_present_tex(id<MTLCommandBuffer> cb, id<MTLTexture> tex, id<MT
 	}
 	[enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
 
-	// Crisp on-screen Metal Performance HUD (4 lines: FPS, Res/Tags, CPU/GPU/RAM, Battery/Watts/Time)
+	// Crisp on-screen Metal Performance HUD (4 lines + live 128-frame frametime graph)
 	if (g_hud_enabled && g_pso_hud) {
 		char hl[4][64];
-		double hscale, hnotch;
+		double hscale, hnotch, hCpuMs, hGpuMs;
+		uint8_t ftCopy[FT_HIST_N];
+		uint32_t ftHead, ftCnt;
+		uint64_t stutLastNs;
 		pthread_mutex_lock(&g_hud_lk);
 		strlcpy(hl[0], g_hud_line0, sizeof hl[0]);
 		strlcpy(hl[1], g_hud_line1, sizeof hl[1]);
@@ -1336,12 +1483,18 @@ static int encode_present_tex(id<MTLCommandBuffer> cb, id<MTLTexture> tex, id<MT
 		strlcpy(hl[3], g_hud_line3, sizeof hl[3]);
 		hscale = g_hud_scale;
 		hnotch = g_hud_notch_px;
+		hCpuMs = g_hud_cpu_ms;
+		hGpuMs = g_hud_gpu_comp_ms + g_hud_gpu_pres_ms;
+		ftHead = g_ft_head;
+		ftCnt  = g_ft_count;
+		stutLastNs = g_stutter_last_ns;
+		memcpy(ftCopy, g_ft_packed, sizeof ftCopy);
 		pthread_mutex_unlock(&g_hud_lk);
 		if (hl[0][0]) {
 			struct hud_uniforms hu;
 			memset(&hu, 0, sizeof hu);
 			uint32_t nLines = 0;
-			size_t maxCols = 12;
+			size_t maxCols = 38;
 			for (int ln = 0; ln < 4; ln++) {
 				if (!hl[ln][0]) continue;
 				size_t len = strlen(hl[ln]);
@@ -1356,8 +1509,10 @@ static int encode_present_tex(id<MTLCommandBuffer> cb, id<MTLTexture> tex, id<MT
 			}
 			hu.lineCount = nLines;
 			float sc = (float)(hscale >= 1.5 ? 2.0 : 1.0);
+			float graphH = 38.0f * sc;
 			float bw = (16.0f + (float)maxCols * 6.0f) * sc;
-			float bh = (11.0f + (float)nLines * 10.0f) * sc;
+			float textH = (10.0f + (float)nLines * 10.0f) * sc;
+			float bh = textH + graphH + 6.0f * sc;
 			float bx = 14.0f * sc;
 			float by = (float)hnotch + 12.0f * sc;
 			hu.boxPx[0] = bx; hu.boxPx[1] = by;
@@ -1365,6 +1520,22 @@ static int encode_present_tex(id<MTLCommandBuffer> cb, id<MTLTexture> tex, id<MT
 			hu.screenPx[0] = (float)dr.texture.width;
 			hu.screenPx[1] = (float)dr.texture.height;
 			hu.pxScale = sc;
+
+			// Pack oldest->newest samples into graphMs[32]
+			hu.graphBox[0] = 8.0f * sc;
+			hu.graphBox[1] = textH;
+			hu.graphBox[2] = bw - 8.0f * sc;
+			hu.graphBox[3] = textH + graphH;
+			hu.graphCount = ftCnt;
+			uint64_t nowt = now_ns();
+			hu.graphFlags = (stutLastNs > 0 && nowt > stutLastNs && (nowt - stutLastNs) < 1200000000ULL) ? 1u : 0u;
+			hu.cpuMsNorm  = (float)(hCpuMs / 50.0);
+			hu.gpuMsNorm  = (float)(hGpuMs / 50.0);
+			uint32_t oldest = (ftCnt < FT_HIST_N) ? 0u : ftHead;
+			for (uint32_t i = 0; i < ftCnt; i++) {
+				uint8_t b = ftCopy[(oldest + i) & (FT_HIST_N - 1u)];
+				hu.graphMs[i >> 2] |= ((uint32_t)b) << ((i & 3u) * 8u);
+			}
 
 			[enc setRenderPipelineState:g_pso_hud];
 			[enc setVertexBytes:&hu length:sizeof hu atIndex:0];
@@ -1544,15 +1715,7 @@ static void sample_sys_telemetry_bg(void)
 		appGB = (double)tvm.phys_footprint / (1024.0 * 1024.0 * 1024.0);
 	}
 
-	char l2[64], l3[64];
-	char cbuf[16], gbuf[16];
-	if (cpuPct >= 0) snprintf(cbuf, sizeof cbuf, "%d%%", cpuPct); else strlcpy(cbuf, "--", sizeof cbuf);
-	if (gpuPct >= 0) snprintf(gbuf, sizeof gbuf, "%d%%", gpuPct); else strlcpy(gbuf, "--", sizeof gbuf);
-	if (totGB > 0.5) {
-		snprintf(l2, sizeof l2, "CPU %s  GPU %s  RAM %.1f/%.0fG (G %.1fG)", cbuf, gbuf, usedGB, totGB, appGB);
-	} else {
-		snprintf(l2, sizeof l2, "CPU %s  GPU %s  RAM %.1fG", cbuf, gbuf, appGB);
-	}
+	char l3[64];
 
 	// 4. Battery %, Discharge/Charge Watts, and Remaining Time via AppleSmartBattery
 	l3[0] = '\0';
@@ -1603,7 +1766,11 @@ static void sample_sys_telemetry_bg(void)
 	}
 
 	pthread_mutex_lock(&g_hud_lk);
-	strlcpy(g_hud_line2, l2, sizeof g_hud_line2);
+	g_tel_cpu_pct = cpuPct;
+	g_tel_gpu_pct = gpuPct;
+	g_tel_used_gb = usedGB;
+	g_tel_tot_gb  = totGB;
+	g_tel_app_gb  = appGB;
 	strlcpy(g_hud_line3, l3, sizeof g_hud_line3);
 	pthread_mutex_unlock(&g_hud_lk);
 }
@@ -1633,8 +1800,35 @@ static void update_hud_title(NSWindow *win, int inW, int inH, int outW, int outH
 		}
 	}
 
+	// Compute 1% Low FPS, Max ms, Stutters, CPU ms, GPU ms from rolling 128-frame window
+	double maxMs = 0.0, low1Fps = 0.0, cpuMs = 0.0, gpuMs = 0.0;
+	int cpuPct = -1, gpuPct = -1;
+	double usedGB = 0.0, totGB = 0.0, appGB = 0.0;
+	uint32_t stutTot = 0;
+	pthread_mutex_lock(&g_hud_lk);
+	cpuPct = g_tel_cpu_pct;
+	gpuPct = g_tel_gpu_pct;
+	usedGB = g_tel_used_gb;
+	totGB  = g_tel_tot_gb;
+	appGB  = g_tel_app_gb;
+	cpuMs  = g_hud_cpu_ms;
+	gpuMs  = g_hud_gpu_comp_ms + g_hud_gpu_pres_ms;
+	stutTot = g_stutter_total;
+	if (g_ft_count >= 4) {
+		float w1 = 0.0f, w2 = 0.0f;
+		for (uint32_t i = 0; i < g_ft_count; i++) {
+			float v = g_ft_ring[i];
+			if (v > w1) { w2 = w1; w1 = v; }
+			else if (v > w2) { w2 = v; }
+		}
+		maxMs = (double)w1;
+		double p99 = (w2 > 0.1f) ? (0.5 * ((double)w1 + (double)w2)) : (double)w1;
+		if (p99 > 0.1) low1Fps = 1000.0 / p99;
+	}
+	pthread_mutex_unlock(&g_hud_lk);
+
 	// Update on-screen Metal HUD text (used in both fullscreen and windowed modes)
-	char l0[64], l1[64], tags[48];
+	char l0[64], l1[64], l2[64], tags[48];
 	tags[0] = '\0';
 	if (g_upscale_enabled) {
 		const char *ut = g_using_mfx
@@ -1651,18 +1845,32 @@ static void update_hud_title(NSWindow *win, int inW, int inH, int outW, int outH
 		strlcat(tags, cb, sizeof tags);
 	}
 	if (g_metal_enabled && g_fg_enabled) {
-		snprintf(l0, sizeof l0, "%.0f FPS  %.1fMS  (%.0f BASE)", outFps, ms, baseFps);
+		snprintf(l0, sizeof l0, "%.0f FPS (%.0fB) %.1fMS | 1%%L %.0f | STUT %u",
+			 outFps, baseFps, ms, low1Fps, stutTot);
 	} else {
-		snprintf(l0, sizeof l0, "%.0f FPS  %.1fMS", baseFps, baseFps > 0.1 ? (1000.0 / baseFps) : 0.0);
+		double bms = baseFps > 0.1 ? (1000.0 / baseFps) : 0.0;
+		snprintf(l0, sizeof l0, "%.0f FPS %.1fMS | 1%%L %.0f | MAX %.1f | STUT %u",
+			 baseFps, bms, low1Fps, maxMs, stutTot);
 	}
 	if (inW > 0 && outW > 0) {
 		snprintf(l1, sizeof l1, "%dx%d -> %dx%d%s", inW, inH, outW, outH, tags);
 	} else {
 		snprintf(l1, sizeof l1, "OPENGL%s", tags);
 	}
+	char cbuf[24], gbuf[24];
+	if (cpuPct >= 0) snprintf(cbuf, sizeof cbuf, "%d%% %.1fMS", cpuPct, cpuMs);
+	else             snprintf(cbuf, sizeof cbuf, "%.1fMS", cpuMs);
+	if (gpuPct >= 0) snprintf(gbuf, sizeof gbuf, "%d%% %.1fMS", gpuPct, gpuMs);
+	else             snprintf(gbuf, sizeof gbuf, "%.1fMS", gpuMs);
+	if (totGB > 0.5) {
+		snprintf(l2, sizeof l2, "CPU %s | GPU %s | RAM %.1f/%.0fG", cbuf, gbuf, usedGB, totGB);
+	} else {
+		snprintf(l2, sizeof l2, "CPU %s | GPU %s | RAM %.1fG", cbuf, gbuf, appGB);
+	}
 	pthread_mutex_lock(&g_hud_lk);
 	strlcpy(g_hud_line0, l0, sizeof g_hud_line0);
 	strlcpy(g_hud_line1, l1, sizeof g_hud_line1);
+	strlcpy(g_hud_line2, l2, sizeof g_hud_line2);
 	pthread_mutex_unlock(&g_hud_lk);
 
 	if (!g_hud_enabled || !win || g_fs_active) return;
@@ -2381,7 +2589,15 @@ static void run_metal_frame(CGLContextObj cgl, NSView *targetView, int glW, int 
 		if (didCompute) {
 			waitSeq = ++g_compute_seq;
 			[cb encodeSignalEvent:g_compute_ev value:waitSeq];
+			if (g_hud_enabled) {
+				[cb addCompletedHandler:^(id<MTLCommandBuffer> b) {
+					double d = (b.GPUEndTime - b.GPUStartTime) * 1000.0;
+					if (d > 0.0) record_gpu_compute_ms(d);
+				}];
+			}
 			[cb commit];
+		} else {
+			g_hud_gpu_comp_ms = 0.0;
 		}
 
 		// Hand off drawable presentation (cb1 + optional cb2) to serial g_present_q on g_present_queue.
@@ -2394,6 +2610,7 @@ static void run_metal_frame(CGLContextObj cgl, NSView *targetView, int glW, int 
 			id<MTLTexture> tBwd  = (doFg && !fgFast && flowBwdOut) ? [flowBwdOut retain] : nil;
 			id<MTLBuffer>  bSad  = doFg ? [sadBuf retain] : nil;
 			id<MTLTexture> tUi   = uiTex ? [uiTex retain] : nil;
+			int hudOn = g_hud_enabled;
 			dispatch_async(g_present_q, ^{
 				@autoreleasepool {
 					if (__atomic_load_n(&g_present_gen, __ATOMIC_SEQ_CST) == myGen) {
@@ -2402,6 +2619,12 @@ static void run_metal_frame(CGLContextObj cgl, NSView *targetView, int glW, int 
 							if (waitSeq) [cb1 encodeWaitForEvent:g_compute_ev value:waitSeq];
 							int ok1 = encode_present_tex(cb1, tCurr, tUi, sharpen, ndcX, ndcY, ndcW, ndcH, 0.0,
 										     tPrev, tFwd, tBwd, bSad, &fp, fgFast);
+							if (hudOn && ok1) {
+								[cb1 addCompletedHandler:^(id<MTLCommandBuffer> b) {
+									double d = (b.GPUEndTime - b.GPUStartTime) * 1000.0;
+									if (d > 0.0) record_gpu_present_ms(d * 2.0);
+								}];
+							}
 							[cb1 commit];
 							if (ok1) __atomic_add_fetch(&g_stats_out_frames, 1, __ATOMIC_RELAXED);
 
@@ -2415,6 +2638,12 @@ static void run_metal_frame(CGLContextObj cgl, NSView *targetView, int glW, int 
 							if (waitSeq) [cb1 encodeWaitForEvent:g_compute_ev value:waitSeq];
 							int ok1 = encode_present_tex(cb1, tCurr, tUi, sharpen, ndcX, ndcY, ndcW, ndcH, 0.0,
 										     nil, nil, nil, nil, NULL, 0u);
+							if (hudOn && ok1) {
+								[cb1 addCompletedHandler:^(id<MTLCommandBuffer> b) {
+									double d = (b.GPUEndTime - b.GPUStartTime) * 1000.0;
+									if (d > 0.0) record_gpu_present_ms(d);
+								}];
+							}
 							[cb1 commit];
 							if (ok1) __atomic_add_fetch(&g_stats_out_frames, 1, __ATOMIC_RELAXED);
 						}
@@ -2432,6 +2661,7 @@ static void run_metal_frame(CGLContextObj cgl, NSView *targetView, int glW, int 
 	}
 
 	g_stats_base_frames++;
+	record_frame_telemetry(now_ns());
 	{
 		extern void m32_gl_end_frame(void);
 		m32_gl_end_frame();
@@ -2523,6 +2753,7 @@ void m32_metal_present_nsgl(void *ns_opengl_context)
 	if (!did_metal) {
 		g_stats_base_frames++;
 		g_stats_out_frames++;
+		record_frame_telemetry(now_ns());
 		{
 			extern void m32_gl_end_frame(void);
 			m32_gl_end_frame();
