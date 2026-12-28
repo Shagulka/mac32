@@ -191,8 +191,12 @@ static int w_waitpid(int pid, uint32_t st, int opt) { int s = 0; int rc = waitpi
 
 // opendir/readdir: DIR is a host object; struct dirent (old i386, 32-bit ino):
 // d_ino u32, d_reclen u16, d_type u8, d_namlen u8, d_name[256]  = 264 bytes
+// dir slot index is stored at +1052 so both 32-bit dirent (264 bytes) and
+// $INODE64 dirent (21 + 1024 bytes) fit safely before it.
+#define DIR_SLOT_OFF 1052
 static void t_opendir(uint32_t *args, struct hres *r);
 static void t_readdir(uint32_t *args, struct hres *r);
+static void t_readdir64(uint32_t *args, struct hres *r);
 static void t_closedir(uint32_t *args, struct hres *r);
 static DIR *dirs[1024];
 static void t_opendir(uint32_t *args, struct hres *r)
@@ -202,8 +206,8 @@ static void t_opendir(uint32_t *args, struct hres *r)
 	for (int i = 1; i < 1024; i++)
 		if (!dirs[i]) {
 			dirs[i] = d;
-			g32 g = gcalloc(1, 264 + 8);
-			*(uint32_t *)G2H(g + 264) = (uint32_t)i;
+			g32 g = gcalloc(1, DIR_SLOT_OFF + 4);
+			*(uint32_t *)G2H(g + DIR_SLOT_OFF) = (uint32_t)i;
 			RET(g);
 			return;
 		}
@@ -212,7 +216,7 @@ static void t_opendir(uint32_t *args, struct hres *r)
 }
 static void t_readdir(uint32_t *args, struct hres *r)
 {
-	DIR *d = dirs[*(uint32_t *)G2H(A(0) + 264)];
+	DIR *d = dirs[*(uint32_t *)G2H(A(0) + DIR_SLOT_OFF)];
 	struct dirent *e = readdir(d);
 	if (!e) { RET(0); return; }
 	uint8_t *g = G2H(A(0));
@@ -224,9 +228,27 @@ static void t_readdir(uint32_t *args, struct hres *r)
 	g[8 + g[7]] = 0;
 	RET(A(0));
 }
+static void t_readdir64(uint32_t *args, struct hres *r)
+{
+	DIR *d = dirs[*(uint32_t *)G2H(A(0) + DIR_SLOT_OFF)];
+	struct dirent *e = readdir(d);
+	if (!e) { RET(0); return; }
+	uint8_t *g = G2H(A(0));
+	uint64_t ino = e->d_ino, off = e->d_seekoff;
+	uint16_t nl = e->d_namlen > 1023 ? 1023 : (uint16_t)e->d_namlen;
+	uint16_t rl = (uint16_t)((21 + nl + 1 + 7) & ~7u);
+	memcpy(g + 0, &ino, 8);
+	memcpy(g + 8, &off, 8);
+	memcpy(g + 16, &rl, 2);
+	memcpy(g + 18, &nl, 2);
+	g[20] = e->d_type;
+	memcpy(g + 21, e->d_name, nl);
+	g[21 + nl] = 0;
+	RET(A(0));
+}
 static void t_closedir(uint32_t *args, struct hres *r)
 {
-	uint32_t i = *(uint32_t *)G2H(A(0) + 264);
+	uint32_t i = *(uint32_t *)G2H(A(0) + DIR_SLOT_OFF);
 	int rc = closedir(dirs[i]);
 	dirs[i] = NULL;
 	gfree(A(0));
@@ -371,7 +393,7 @@ static void t_assert_rtn(uint32_t *args, struct hres *r)
 
 static void t_readdir_r(uint32_t *args, struct hres *r)	// (dir, entry, result *)
 {
-	DIR *d = dirs[*(uint32_t *)G2H(A(0) + 264)];
+	DIR *d = dirs[*(uint32_t *)G2H(A(0) + DIR_SLOT_OFF)];
 	struct dirent *e = readdir(d);
 	if (!e) { *(g32 *)G2H(A(2)) = 0; RET(0); return; }
 	uint8_t *g = G2H(A(1));
@@ -384,7 +406,26 @@ static void t_readdir_r(uint32_t *args, struct hres *r)	// (dir, entry, result *
 	*(g32 *)G2H(A(2)) = A(1);
 	RET(0);
 }
-static void t_rewinddir(uint32_t *args, struct hres *r) { (void)r; rewinddir(dirs[*(uint32_t *)G2H(A(0) + 264)]); }
+static void t_readdir_r64(uint32_t *args, struct hres *r)	// (dir, entry, result *)
+{
+	DIR *d = dirs[*(uint32_t *)G2H(A(0) + DIR_SLOT_OFF)];
+	struct dirent *e = readdir(d);
+	if (!e) { *(g32 *)G2H(A(2)) = 0; RET(0); return; }
+	uint8_t *g = G2H(A(1));
+	uint64_t ino = e->d_ino, off = e->d_seekoff;
+	uint16_t nl = e->d_namlen > 1023 ? 1023 : (uint16_t)e->d_namlen;
+	uint16_t rl = (uint16_t)((21 + nl + 1 + 7) & ~7u);
+	memcpy(g + 0, &ino, 8);
+	memcpy(g + 8, &off, 8);
+	memcpy(g + 16, &rl, 2);
+	memcpy(g + 18, &nl, 2);
+	g[20] = e->d_type;
+	memcpy(g + 21, e->d_name, nl);
+	g[21 + nl] = 0;
+	*(g32 *)G2H(A(2)) = A(1);
+	RET(0);
+}
+static void t_rewinddir(uint32_t *args, struct hres *r) { (void)r; rewinddir(dirs[*(uint32_t *)G2H(A(0) + DIR_SLOT_OFF)]); }
 
 g32 mac32_tlv_addr(g32 desc);	// macho.c
 
@@ -431,7 +472,9 @@ static struct hfn libc2[] = {
 	G("_umask", umask, "i:i"), G("_symlink", symlink, "i:pp"), G("_readlink", readlink, "i:ppu"),
 	R("_getcwd", t_getcwd), R("_realpath", t_realpath),
 	R("_opendir", t_opendir), R("_readdir", t_readdir), R("_readdir_r", t_readdir_r), R("_rewinddir", t_rewinddir), R("_rewinddir$UNIX2003", t_rewinddir), R("_closedir", t_closedir),
-	R("_opendir$INODE64", t_opendir), R("_closedir$INODE64", t_closedir),
+	R("_opendir$INODE64", t_opendir), R("_opendir$INODE64$UNIX2003", t_opendir),
+	R("_readdir$INODE64", t_readdir64), R("_readdir_r$INODE64", t_readdir_r64),
+	R("_rewinddir$INODE64", t_rewinddir), R("_closedir$INODE64", t_closedir),
 	G("_fork", fork, "i:"), G("_getppid", getppid, "i:"), G("_setsid", setsid, "i:"),
 	R("_execvp", t_execvp), R("_execv", t_execv), R("_execve", t_execve),
 	G("_system", system, "i:p"), R("_popen", t_popen), R("_pclose", t_pclose),
@@ -496,6 +539,7 @@ static struct hfn libc2[] = {
 	G("_powf", powf, "f:ff"), G("_expf", expf, "f:f"), G("_logf", logf, "f:f"), G("_log10f", log10f, "f:f"),
 	G("_floorf", floorf, "f:f"), G("_ceilf", ceilf, "f:f"), G("_fmodf", fmodf, "f:ff"), G("_fabsf", fabsf, "f:f"),
 	G("_roundf", roundf, "f:f"), G("_modff", w_modff, "f:fp"), G("_exp2f", exp2f, "f:f"), G("_log2f", log2f, "f:f"),
+	G("_sinhf", sinhf, "f:f"), G("_coshf", coshf, "f:f"),
 	G("_lround", lround, "i:d"), G("_lroundf", lroundf, "i:f"), G("_llround", llround, "l:d"),
 	G("_abs", w_abs, "i:i"), G("_labs", w_labs, "i:i"),
 	G("___sincos", w_sincos, "v:dpp"), G("___sincosf", w_sincosf, "v:fpp"),
