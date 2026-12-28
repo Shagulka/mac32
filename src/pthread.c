@@ -213,7 +213,7 @@ static void *thread_main(void *p)
 
 // pthread_exit from guest code: leave the guest frames by jumping back to
 // thread_main (a host pthread_exit from inside a 32-bit call wedges Rosetta)
-static void t_pthread_exit(uint32_t *args, struct hres *r)
+void thunk_pthread_exit(uint32_t *args, struct hres *r)
 {
 	(void)r;
 	if (exit_jb) { exit_value = A(0); _longjmp(*exit_jb, 1); }
@@ -231,6 +231,7 @@ static void t_attr_noop(uint32_t *args, struct hres *r) { (void)args; RET(0); }
 
 static void create_thread(uint32_t *args, struct hres *r, int suspended_start);
 static void t_create(uint32_t *args, struct hres *r) { create_thread(args, r, 0); }
+void thunk_pthread_create(uint32_t *args, struct hres *r) { create_thread(args, r, 0); }	// for CarbonCore's threads (tbmisc.m)
 static void t_create_suspended(uint32_t *args, struct hres *r) { create_thread(args, r, 1); }
 static void t_thread_resume(uint32_t *args, struct hres *r)
 {
@@ -410,7 +411,7 @@ static void t_setcanceltype(uint32_t *args, struct hres *r)
 }
 
 static struct hfn pth[] = {
-	R("_pthread_exit", t_pthread_exit), R("_pthread_exit$UNIX2003", t_pthread_exit),
+	R("_pthread_exit", thunk_pthread_exit), R("_pthread_exit$UNIX2003", thunk_pthread_exit),
 	R("_pthread_cancel", t_cancel), R("_pthread_cancel$UNIX2003", t_cancel),
 	R("_pthread_setcanceltype", t_setcanceltype), R("_pthread_setcanceltype$UNIX2003", t_setcanceltype),
 	R("_pthread_mutex_init", t_mutex_init), R("_pthread_mutex_destroy", t_mutex_destroy),

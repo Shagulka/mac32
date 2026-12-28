@@ -620,6 +620,44 @@ static void nsapp_adopt(Class target, int explicit)
 	else dispatch_async(dispatch_get_main_queue(), swap);
 }
 
+// Screen calls a worker thread hands to the main thread, which must also serve
+// them while it waits for a lock: the worker may hold that lock (MPEG Streamclip
+// at the end of an export). An old AppKit ran them on the worker itself.
+struct ui_job { void (^run)(void); dispatch_semaphore_t done; struct ui_job *next; };
+static struct ui_job *ui_jobs;
+static pthread_mutex_t ui_mutex = PTHREAD_MUTEX_INITIALIZER;
+static void ui_serve(void)
+{
+	for (;;) {
+		pthread_mutex_lock(&ui_mutex);
+		struct ui_job *j = ui_jobs;
+		if (j) ui_jobs = j->next;
+		pthread_mutex_unlock(&ui_mutex);
+		if (!j) return;
+		dispatch_semaphore_t done = j->done;	// j is on the worker's stack
+		dispatch_retain(done);
+		j->run();
+		dispatch_semaphore_signal(done);
+		dispatch_release(done);
+	}
+}
+static void ui_run(void (^run)(void))
+{
+	struct ui_job j = { run, dispatch_semaphore_create(0), NULL };
+	pthread_mutex_lock(&ui_mutex);
+	struct ui_job **p = &ui_jobs;
+	while (*p) p = &(*p)->next;
+	*p = &j;
+	pthread_mutex_unlock(&ui_mutex);
+	dispatch_async(dispatch_get_main_queue(), ^{ ui_serve(); });
+	dispatch_semaphore_wait(j.done, DISPATCH_TIME_FOREVER);
+	dispatch_release(j.done);
+}
+static void ui_lock(id lock)
+{
+	while (![lock lockBeforeDate:[NSDate dateWithTimeIntervalSinceNow:0.002]]) ui_serve();
+}
+
 static void call_host(id target, Class super_cls, SEL hsel, const char *selname,
 		      const uint32_t *ga, struct hres *r, g32 sret)
 {
@@ -712,12 +750,17 @@ static void call_host(id target, Class super_cls, SEL hsel, const char *selname,
 		// the drawing may be OpenGL done with this thread's context (the
 		// caller waits meanwhile, so the context is used by one thread)
 		CGLContextObj gl = CGLGetCurrentContext();
-		dispatch_sync(dispatch_get_main_queue(), ^{
+		ui_run(^{
 			CGLContextObj was = CGLGetCurrentContext();
 			if (gl) CGLSetCurrentContext(gl);
 			call_host(target, super_cls, hsel, selname, ga, r, sret);
 			if (gl) CGLSetCurrentContext(was);
 		});
+		return;
+	}
+	if (!strcmp(selname, "lock") && !super_cls && NSThread.isMainThread &&
+	    ([target isKindOfClass:NSLock.class] || [target isKindOfClass:NSRecursiveLock.class])) {
+		ui_lock(target);
 		return;
 	}
 	NSMethodSignature *sig;
@@ -1504,6 +1547,25 @@ static void pose_as(Class poser, g32 gtarget)
 	}
 }
 
+// AppKit turns an old combo box's list into a view-based table as it unpacks
+// one, and compares the column's identifier as a string. Interface Builder
+// once wrote a number there (MPEG Streamclip's nib); make it a string first.
+static void (*combo_migrate)(id, SEL);
+static void combo_migrate_fixed(NSComboBoxCell *self, SEL sel)
+{
+	Ivar iv = class_getInstanceVariable(NSComboBoxCell.class, "_tableView");
+	NSTableView *t = iv ? object_getIvar(self, iv) : nil;
+	if ([t isKindOfClass:NSTableView.class])
+		for (NSTableColumn *c in t.tableColumns)
+			if (c.identifier && ![(id)c.identifier isKindOfClass:NSString.class]) c.identifier = [(id)c.identifier description];
+	combo_migrate(self, sel);
+}
+static void old_nibs(void)
+{
+	Method m = class_getInstanceMethod(NSComboBoxCell.class, NSSelectorFromString(@"_migrateTableViewToViewBasedIfNeeded"));
+	if (m && !combo_migrate) combo_migrate = (void (*)(id, SEL))method_setImplementation(m, (IMP)combo_migrate_fixed);
+}
+
 // NSApplicationMain(argc, argv): the principal class's shared app, the main
 // nib, then the run loop
 static void t_NSApplicationMain(uint32_t *args, struct hres *r)
@@ -1516,6 +1578,7 @@ static void t_NSApplicationMain(uint32_t *args, struct hres *r)
 	if (app_poser && [app_poser isSubclassOfClass:c]) c = app_poser;
 	NSApplication *app = [c sharedApplication];
 	NSString *nib = [b objectForInfoDictionaryKey:@"NSMainNibFile"];
+	old_nibs();
 	LOG("objc: NSApplicationMain: %s, nib %s\n", class_getName(c), nib ? nib.UTF8String : "(none)");
 	if (nib && ![b loadNibNamed:nib owner:app topLevelObjects:nil])
 		LOG("objc: could not load the main nib %s\n", nib.UTF8String);
@@ -1613,12 +1676,18 @@ static void t_NSRunAlertPanel(uint32_t *args, struct hres *r)
 		NSString *msg = [NSString stringWithUTF8String:c];
 		free(c);
 		fprintf(stderr, "[mac32] alert: %s: %s\n", title.UTF8String, msg.UTF8String);
-		NSAlert *a = [[NSAlert new] autorelease];
-		a.messageText = title;
-		a.informativeText = msg;
 		NSString *b[3] = { A(2) ? objc_unwrap(A(2)) : @"OK", A(3) ? objc_unwrap(A(3)) : nil, A(4) ? objc_unwrap(A(4)) : nil };
-		for (int i = 0; i < 3; i++) if (b[i]) [a addButtonWithTitle:b[i]];
-		NSModalResponse resp = [a runModal];
+		NSString **bp = b;
+		__block NSModalResponse resp = 0;
+		void (^show)(void) = ^{
+			NSAlert *a = [[NSAlert new] autorelease];
+			a.messageText = title;
+			a.informativeText = msg;
+			for (int i = 0; i < 3; i++) if (bp[i]) [a addButtonWithTitle:bp[i]];
+			resp = [a runModal];
+		};
+		// old AppKit let a worker thread put up an alert; now only the main one may
+		if (NSThread.isMainThread) show(); else dispatch_sync(dispatch_get_main_queue(), show);
 		// NSAlertDefaultReturn 1, NSAlertAlternateReturn 0, NSAlertOtherReturn -1
 		RET(resp == NSAlertFirstButtonReturn ? 1 : resp == NSAlertSecondButtonReturn ? 0 : (uint32_t)-1);
 	}

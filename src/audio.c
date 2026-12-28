@@ -225,6 +225,7 @@ static void t_ok(uint32_t *args, struct hres *r) { (void)args; RET(0); }
 enum { MAXBUF = 8 };
 struct gunit {
 	AudioUnit u;
+	uint32_t scope, bus;		// a mixer has a callback for each input
 	g32 proc, refcon;		// guest AURenderCallback
 	int v1;				// proc is a pre-10.2 AudioUnitInputCallback
 	g32 flags, ts, abl;		// guest scratch: flags, AudioTimeStamp (64 bytes), buffer list
@@ -234,14 +235,16 @@ struct gunit {
 };
 static struct gunit *units;
 
-static struct gunit *unit_of(AudioUnit u, int make)
+static struct gunit *unit_of(AudioUnit u, uint32_t scope, uint32_t bus)
 {
 	pthread_mutex_lock(&lk);
 	struct gunit *g = units;
-	while (g && g->u != u) g = g->next;
-	if (!g && make) {
+	while (g && (g->u != u || g->scope != scope || g->bus != bus)) g = g->next;
+	if (!g) {
 		g = calloc(1, sizeof *g);
 		g->u = u;
+		g->scope = scope;
+		g->bus = bus;
 		g->flags = gcalloc(1, 4);
 		g->ts = gcalloc(1, 64);
 		g->abl = gcalloc(1, 4 + 12 * MAXBUF);
@@ -255,14 +258,15 @@ static struct gunit *unit_of(AudioUnit u, int make)
 static void unit_forget(AudioUnit u)
 {
 	pthread_mutex_lock(&lk);
-	for (struct gunit **p = &units; *p; p = &(*p)->next)
+	for (struct gunit **p = &units; *p;)
 		if ((*p)->u == u) {
 			struct gunit *g = *p;
 			*p = g->next;
 			for (int i = 0; i < MAXBUF; i++) gfree(g->data[i]);
 			gfree(g->flags), gfree(g->ts), gfree(g->abl);
 			free(g);
-			break;
+		} else {
+			p = &(*p)->next;
 		}
 	pthread_mutex_unlock(&lk);
 }
@@ -304,7 +308,7 @@ static OSStatus unit_render(void *ud, AudioUnitRenderActionFlags *flags, const A
 	return s;
 }
 
-static void t_FindNextComponent(uint32_t *args, struct hres *r)
+void t_FindNextComponent(uint32_t *args, struct hres *r)
 {
 	// (Component previous, ComponentDescription *): the description has the
 	// same five UInt32s as AudioComponentDescription. Programs from before
@@ -319,20 +323,20 @@ static void t_FindNextComponent(uint32_t *args, struct hres *r)
 	AudioComponent c = AudioComponentFindNext(A(0) ? hobj_unwrap(A(0)) : NULL, &d);
 	RET(c ? hobj_wrap(c) : 0);
 }
-static void t_OpenAComponent(uint32_t *args, struct hres *r)
+void t_OpenAComponent(uint32_t *args, struct hres *r)
 {
 	AudioComponentInstance u = NULL;
 	OSStatus s = A(0) ? AudioComponentInstanceNew(hobj_unwrap(A(0)), &u) : -50;
 	*(g32 *)G2H(A(1)) = s ? 0 : hobj_wrap(u);
 	RET(s);
 }
-static void t_OpenComponent(uint32_t *args, struct hres *r)
+void t_OpenComponent(uint32_t *args, struct hres *r)
 {
 	AudioComponentInstance u = NULL;
 	OSStatus s = A(0) ? AudioComponentInstanceNew(hobj_unwrap(A(0)), &u) : -50;
 	RET(s ? 0 : hobj_wrap(u));
 }
-static void t_CloseComponent(uint32_t *args, struct hres *r)
+void t_CloseComponent(uint32_t *args, struct hres *r)
 {
 	if (!A(0)) { RET(-50); return; }
 	AudioUnit u = hobj_unwrap(A(0));
@@ -348,7 +352,7 @@ static void t_AudioUnitSetProperty(uint32_t *args, struct hres *r)
 	AudioUnit u = hobj_unwrap(A(0));
 	// 7 is kAudioUnitProperty_SetInputCallback from before 10.2 (SDL 1.2.13)
 	if ((A(1) == kAudioUnitProperty_SetRenderCallback || A(1) == 7) && A(4)) {
-		struct gunit *g = unit_of(u, 1);
+		struct gunit *g = unit_of(u, A(2), A(3));
 		uint32_t *cb = G2H(A(4));
 		g->proc = cb[0];
 		g->refcon = cb[1];

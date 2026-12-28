@@ -395,6 +395,7 @@ static g32 dlerr_g;
 #define SYS_HANDLE 16
 #define STEAM_HANDLE 32	// steamclient.dylib -> Steam bridge (steam.c)
 g32 steamclient_sym(const char *name);
+int macho_is_quicktime(const char *path);	// Apple's own QuickTime, loaded as guest code
 static int is_system_path(const char *p)
 {
 	return p && (!strncmp(p, "/System/", 8) || !strncmp(p, "/usr/lib/", 9));
@@ -402,7 +403,7 @@ static int is_system_path(const char *p)
 static void t_dlopen(uint32_t *args, struct hres *r)
 {
 	const char *p = A(0) ? G2H(A(0)) : NULL;
-	if (is_system_path(p)) { LOG("dlopen(%s): host library\n", p); RET(SYS_HANDLE); return; }
+	if (is_system_path(p) && !macho_is_quicktime(p)) { LOG("dlopen(%s): host library\n", p); RET(SYS_HANDLE); return; }
 	if (p && strstr(p, "steamclient.dylib")) { LOG("dlopen(%s): Steam bridge\n", p); RET(STEAM_HANDLE); return; }
 	struct image *img = macho_dlopen(p);
 	if (!img) {
@@ -418,6 +419,7 @@ static void t_dlopen(uint32_t *args, struct hres *r)
 static void t_dlsym(uint32_t *args, struct hres *r)
 {
 	char nm[512];
+	dlerr[0] = 0;			// each call starts with no error, as in dyld
 	snprintf(nm, sizeof nm, "_%s", (char *)G2H(A(1)));
 	g32 h = A(0), a;
 	if (h == 0xfffffffe || h == 0xfffffffd || h == 0xfffffffb)	// RTLD_DEFAULT/NEXT/SELF
@@ -433,7 +435,13 @@ static void t_dlsym(uint32_t *args, struct hres *r)
 			return;
 		}
 		a = macho_dlsym(handles[h / 16], nm);
+		if (!a) a = host_lookup(nm);		// a library's handle covers what it links to
 	}
+	// QuickTime's codecs look up a long list of old Carbon calls and quit if
+	// one is absent, though they use few: give those a stub that says so if called
+	g32 off;
+	const char *who = !a && getenv("MAC32_QUICKTIME") ? macho_addr_name(args[-1], &off) : NULL;
+	if (who && (strstr(who, "QuickTime") || strstr(who, "264"))) a = missing_stub(nm);
 	if (!a) snprintf(dlerr, sizeof dlerr, "dlsym: symbol %s not found", nm + 1);
 	RET(a);
 }
