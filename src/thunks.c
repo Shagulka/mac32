@@ -72,21 +72,28 @@ void thunk_register(struct hfn *list, size_t n)
 		hadd(&list[i]);
 	}
 }
-void thunk_override(struct hfn *f)
+// Same, but an entry that is there already gives way: GL fast overrides and
+// the Toolbox parts that come in with Apple's own QuickTime (toolbox.c).
+void thunk_override(struct hfn *list, size_t n)
 {
-	struct hfn *old = hfind(f->name);
-	f->gl = !strncmp(f->name, "_gl", 3);
-	f->leaf = f->gl && strncmp(f->name, "_glu", 4);
-	f->batch_ok = f->gl ? is_batch_ok_name(f->name) : 0;
-	if (old) {
-		old->kind = f->kind;
-		old->fn = f->fn;
-		old->sig = f->sig;
-		old->ctx = f->ctx;
-		old->batch_ok = f->batch_ok;
-		old->fast = 0;
-	} else {
-		hadd(f);
+	for (size_t i = 0; i < n; i++) {
+		struct hfn *f = &list[i];
+		f->gl = !strncmp(f->name, "_gl", 3);
+		f->leaf = f->gl && strncmp(f->name, "_glu", 4);
+		f->batch_ok = f->gl ? is_batch_ok_name(f->name) : 0;
+		struct hfn *old = hfind(f->name);
+		if (old) {
+			old->kind = f->kind;
+			old->fn = f->fn;
+			old->sig = f->sig;
+			old->ctx = f->ctx;
+			old->gl = f->gl;
+			old->leaf = f->leaf;
+			old->batch_ok = f->batch_ok;
+			old->fast = 0;
+		} else {
+			hadd(f);
+		}
 	}
 }
 
@@ -154,8 +161,19 @@ g32 missing_stub(const char *name)
 const char *hostcall_name(uint32_t idx) { return idx < nhfn ? table[idx]->name : "?"; }
 
 void guest_backtrace(g32 ret, g32 ebp);
-static void call_missing(struct hfn *h, uint32_t *args)
+static void call_missing(struct hfn *h, uint32_t *args, struct hres *r)
 {
+	// Say so once, answer 0 and go on: with MAC32_MISSING=log, to list what a
+	// program needs, and always when Apple's own QuickTime asks. It has many
+	// calls it can do without, and ending the program would lose the user's work.
+	static int go_on = -1;
+	if (go_on < 0) { const char *e = getenv("MAC32_MISSING"); go_on = e && !strcmp(e, "log"); }
+	if (go_on || macho_in_quicktime(args[-1])) {
+		if (!h->ctx) { h->ctx = h; fprintf(stderr, "[mac32] MISSING %s, from %s\n", h->name, macho_addr_name(args[-1], &(g32){0})); }
+		r->rax = 0;
+		return;
+	}
+	(void)r;
 	// host-call frame: [ebx][edi][esi][ebp][idx][ret][args...]
 	fprintf(stderr, "[mac32] guest called unimplemented function %s\n", h->name);
 	guest_backtrace(args[-1], args[-3]);
@@ -359,7 +377,7 @@ void hfn_call(struct hfn *h, uint32_t *args, struct hres *r)
 	if (__builtin_expect(h->kind == 'R', 1)) { ((rawfn)h->fn)(args, r); return; }	// (no jump table: 5 ns)
 	switch (h->kind) {
 	case 'G': call_generic(h, args, r); break;
-	case 'M': call_missing(h, args); break;
+	case 'M': call_missing(h, args, r); break;
 	case 'C': ((void (*)(struct hfn *, uint32_t *, struct hres *))h->fn)(h, args, r); break;
 	default: die("bad host entry %s", h->name);
 	}
@@ -427,6 +445,14 @@ void thunks_init(void)
 	thunks_carbon_init();
 	thunks_qd_init();
 	thunks_qt_init();
+	thunks_toolbox_init();		// these do nothing without MAC32_QUICKTIME
+	thunks_tbfiles_init();
+	thunks_tbquickdraw_init();
+	thunks_tbmisc_init();
+	thunks_tbcoll_init();
+	thunks_tbmedia_init();
+	thunks_tbapp_init();
+	thunks_tbmovieview_init();
 	cpu_fast_init(bind_fast);
 	glr_init(bind_fast);
 	gl_metal_init();

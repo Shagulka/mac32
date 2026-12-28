@@ -1517,9 +1517,8 @@ void thunks_gl_init(void)
 {
 	REGISTER(gls);
 	thunks_gl_gen_init();
-	for (size_t i = 0; i < sizeof gl_fast / sizeof gl_fast[0]; i++)
-		thunk_override(&gl_fast[i]);
-	thunk_override(&h_glBlendFunc_ui);
-	thunk_override(&h_glBlendFuncSeparate_ui);
-	thunk_override(&h_glColorMask_ui);
+	OVERRIDE(gl_fast);
+	thunk_override(&h_glBlendFunc_ui, 1);
+	thunk_override(&h_glBlendFuncSeparate_ui, 1);
+	thunk_override(&h_glColorMask_ui, 1);
 }
