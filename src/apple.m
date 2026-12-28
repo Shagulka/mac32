@@ -182,8 +182,10 @@ static CFDictionaryRef mode_dict(CGDisplayModeRef m)
 	d[@"Mode"] = @(CGDisplayModeGetIODisplayModeID(m));
 	d[@"IOFlags"] = @(CGDisplayModeGetIOFlags(m));
 	d[@"UsableForDesktopGUI"] = @(CGDisplayModeIsUsableForDesktopGUI(m));
-	d[@"SafeForHardware"] = @YES;
-	d[@"Stretched"] = @NO;
+	if (m32_telltale_mode) {
+		d[@"SafeForHardware"] = @YES;
+		d[@"Stretched"] = @NO;
+	}
 	return (CFDictionaryRef)CFBridgingRetain(d);
 }
 static void t_CGDisplayAvailableModes(uint32_t *args, struct hres *r)
@@ -289,7 +291,7 @@ static void t_CFArrayReplaceValues(uint32_t *args, struct hres *r)
 	CFRange rng = CFRangeMake((int32_t)A(1), (int32_t)A(2));
 	int32_t n = (int32_t)A(4);
 	const void **v = (A(3) && n > 0) ? unwrap_list(A(3), n) : NULL;
-	if (a) CFArrayReplaceValues(a, rng, v, n);
+	if (a) CFArrayReplaceValues(a, rng, v, v ? n : 0);
 	free(v);
 }
 static void t_CFDictionaryCreate(uint32_t *args, struct hres *r)

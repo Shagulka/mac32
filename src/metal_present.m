@@ -2440,6 +2440,7 @@ static void run_metal_frame(CGLContextObj cgl, NSView *targetView, int glW, int 
 
 void m32_metal_present_nsgl(void *ns_opengl_context)
 {
+	if (m32_gl_batch_pending) m32_gl_flush_batch();
 	init_config_once();
 	NSOpenGLContext *ctx = (NSOpenGLContext *)ns_opengl_context;
 	if (!m32_metal_wants_present()) {
@@ -2532,6 +2533,7 @@ void m32_metal_present_nsgl(void *ns_opengl_context)
 
 int m32_metal_present_cgl(void *cgl_context)
 {
+	if (m32_gl_batch_pending) m32_gl_flush_batch();
 	CGLContextObj cgl = (CGLContextObj)cgl_context;
 	if (!m32_telltale_mode && !getenv("MAC32_FPS_LIMIT")) {
 		return (int)CGLFlushDrawable(cgl);

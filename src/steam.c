@@ -532,8 +532,6 @@ static void steam_method(struct hfn *h, uint32_t *args, struct hres *r)
 		return;
 	}
 	call_sig(fn, m->sig, h->name, args, r);
-	if (getenv("MAC32_STEAMARGS") && !strcmp(m->name, "GetAppID"))
-		fprintf(stderr, "[steam011] %s returned %u\n", h->name, (unsigned)r->rax);
 }
 
 // ---- steamclient exports -------------------------------------------------------

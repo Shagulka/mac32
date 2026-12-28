@@ -186,15 +186,17 @@ static void t_execve(uint32_t *args, struct hres *r)
 }
 static int w_system(const char *cmd)
 {
+	extern int m32_telltale_mode;
 	// Dead legacy telemetry ping blocks scene loads for ~10s per call
-	if (cmd && strstr(cmd, "ping") && strstr(cmd, "telltalegames.com")) return 256;
+	if (m32_telltale_mode && cmd && strstr(cmd, "ping") && strstr(cmd, "telltalegames.com")) return 256;
 	return system(cmd);
 }
 static void t_popen(uint32_t *args, struct hres *r)
 {
+	extern int m32_telltale_mode;
 	const char *cmd = G2H(A(0));
 	const char *mode = G2H(A(1));
-	if (cmd && strstr(cmd, "ping") && strstr(cmd, "telltalegames.com")) {
+	if (m32_telltale_mode && cmd && strstr(cmd, "ping") && strstr(cmd, "telltalegames.com")) {
 		RET(gfile_new(popen("false", mode)));
 		return;
 	}
@@ -421,6 +423,25 @@ static void t_readdir_r(uint32_t *args, struct hres *r)	// (dir, entry, result *
 	*(g32 *)G2H(A(2)) = A(1);
 	RET(0);
 }
+static void t_readdir_r64(uint32_t *args, struct hres *r)	// (dir, entry, result *)
+{
+	DIR *d = dirs[*(uint32_t *)G2H(A(0) + DIR_SLOT_OFF)];
+	struct dirent *e = readdir(d);
+	if (!e) { *(g32 *)G2H(A(2)) = 0; RET(0); return; }
+	uint8_t *g = G2H(A(1));
+	uint64_t ino = e->d_ino, off = e->d_seekoff;
+	uint16_t nl = e->d_namlen > 1023 ? 1023 : (uint16_t)e->d_namlen;
+	uint16_t rl = (uint16_t)((21 + nl + 1 + 7) & ~7u);
+	memcpy(g + 0, &ino, 8);
+	memcpy(g + 8, &off, 8);
+	memcpy(g + 16, &rl, 2);
+	memcpy(g + 18, &nl, 2);
+	g[20] = e->d_type;
+	memcpy(g + 21, e->d_name, nl);
+	g[21 + nl] = 0;
+	*(g32 *)G2H(A(2)) = A(1);
+	RET(0);
+}
 static void t_rewinddir(uint32_t *args, struct hres *r) { (void)r; rewinddir(dirs[*(uint32_t *)G2H(A(0) + DIR_SLOT_OFF)]); }
 
 g32 mac32_tlv_addr(g32 desc);	// macho.c
@@ -485,7 +506,8 @@ static struct hfn libc2[] = {
 	R("_getcwd", t_getcwd), R("_realpath", t_realpath),
 	R("_opendir", t_opendir), R("_readdir", t_readdir), R("_readdir_r", t_readdir_r), R("_rewinddir", t_rewinddir), R("_rewinddir$UNIX2003", t_rewinddir), R("_closedir", t_closedir),
 	R("_opendir$INODE64", t_opendir), R("_opendir$INODE64$UNIX2003", t_opendir),
-	R("_readdir$INODE64", t_readdir64), R("_closedir$INODE64", t_closedir),
+	R("_readdir$INODE64", t_readdir64), R("_readdir_r$INODE64", t_readdir_r64),
+	R("_rewinddir$INODE64", t_rewinddir), R("_closedir$INODE64", t_closedir),
 	G("_fork", fork, "i:"), G("_getppid", getppid, "i:"), G("_setsid", setsid, "i:"),
 	R("_execvp", t_execvp), R("_execv", t_execv), R("_execve", t_execve),
 	G("_system", w_system, "i:p"), R("_popen", t_popen), R("_pclose", t_pclose),

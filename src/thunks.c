@@ -360,6 +360,7 @@ void hostcall_dispatch(uint32_t idx, uint32_t *args, struct hres *r)
 	if (__builtin_expect(m32_gl_batch_pending && h->gl && !h->batch_ok, 0)) {
 		m32_gl_flush_batch();
 	}
+	_Static_assert((RING & (RING - 1)) == 0, "RING must be a power of two");
 	ring[ring_n++ & (RING - 1)] = idx;
 	if (__builtin_expect(trace_calls, 0) && trace_match(h->name)) fprintf(stderr, "[call] %s\n", h->name);
 	switch (h->kind) {

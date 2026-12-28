@@ -974,6 +974,12 @@ static void t_getservbyport(uint32_t *args, struct hres *r)
 	u[0] = nm; u[1] = al; u[2] = (uint32_t)s->s_port; u[3] = pr;
 	RET(gbuf);
 }
+static void t_malloc_get_all_zones(uint32_t *args, struct hres *r)
+{
+	if (A(2)) *(uint32_t *)G2H(A(2)) = 0;
+	if (A(3)) *(uint32_t *)G2H(A(3)) = 0;
+	RET(0);
+}
 static int w_RunCurrentEventLoop(double t) { return (int)RunCurrentEventLoop(t); }
 static int w_mkstemp(char *t) { return mkstemp(t); }
 static void w_swab(const void *a, void *b, int n) { swab(a, b, n); }
@@ -1204,7 +1210,7 @@ static struct hfn legacy_fns[] = {
 	G("_rint", w_rint, "d:d"), G("_lrint", w_lrint, "i:d"), G("_lrintf", w_lrintf, "i:f"), G("___fpclassifyd", w_fpclassifyd, "i:d"), G("___fpclassifyf", w_fpclassifyf, "i:f"),
 	G("_mlock", w_mlock, "i:pu"), G("_munlock", w_munlock, "i:pu"), G("_madvise", w_madvise, "i:pui"), G("_mkstemp", w_mkstemp, "i:p"),
 	R("_if_indextoname", t_if_indextoname), G("_inet_net_pton", w_inet_net_pton, "i:ippu"), R("_getservbyport", t_getservbyport),
-	R("_malloc_default_zone", t_zero), R("_malloc_get_all_zones", t_zero), R("_malloc_zone_print", t_nothing),
+	R("_malloc_default_zone", t_zero), R("_malloc_get_all_zones", t_malloc_get_all_zones), R("_malloc_zone_print", t_nothing),
 	G("_RunCurrentEventLoop", w_RunCurrentEventLoop, "i:d"),
 	G("_swab", w_swab, "v:ppi"), G("_fchdir", w_fchdir, "i:i"), G("_setpriority", w_setpriority, "i:iui"),
 	G("_putenv", w_putenv, "i:p"), G("_putenv$UNIX2003", w_putenv, "i:p"), G("_link", w_link, "i:pp"),

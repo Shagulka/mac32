@@ -120,9 +120,11 @@ static char *patch_twd_shadow_glsl(GLsizei count, const GLchar *const *strings, 
 }
 
 static char *patch_twd_batch_glsl(GLuint sh, const char *src);
+static void batch_clear_shader(GLuint sh);
 static void t_glShaderSource(uint32_t *args, struct hres *r)
 {
 	(void)r;
+	batch_clear_shader(A(0));
 	const void **s = ptrs(A(2), (int)A(1));
 	const GLint *lens = A(3) ? G2H(A(3)) : NULL;
 	char *patched = patch_twd_shadow_glsl((GLsizei)A(1), (const GLchar *const *)s, lens);
@@ -167,6 +169,7 @@ static void t_glShaderSource(uint32_t *args, struct hres *r)
 static void t_glShaderSourceARB(uint32_t *args, struct hres *r)
 {
 	(void)r;
+	batch_clear_shader(A(0));
 	const void **s = ptrs(A(2), (int)A(1));
 	const GLint *lens = A(3) ? G2H(A(3)) : NULL;
 	char *patched = patch_twd_shadow_glsl((GLsizei)A(1), (const GLchar *const *)s, lens);
@@ -263,7 +266,10 @@ static struct mapping *maps;
 static uint32_t nmaps, capmaps;
 static GLuint s_bound_buf[4];
 static int s_bound_buf_valid[4];
+static int s_in_dlist = 0;
+static inline int gl_cache_on(void) { return m32_telltale_mode && !s_in_dlist; }
 static void batch_invalidate_buf(GLuint buf);
+static void batch_reset_active(void);
 void m32_gl_flush_batch(void);
 
 static int buf_target_idx(GLenum target)
@@ -295,13 +301,13 @@ static struct mapping *mapping_for(GLenum target, int create)
 {
 	int ti = buf_target_idx(target);
 	GLuint b = 0;
-	if (ti >= 0 && s_bound_buf_valid[ti]) {
+	if (gl_cache_on() && ti >= 0 && s_bound_buf_valid[ti]) {
 		b = s_bound_buf[ti];
 	} else {
 		GLint bi = 0;
 		glGetIntegerv(binding_of(target), &bi);
 		b = (GLuint)bi;
-		if (ti >= 0) { s_bound_buf[ti] = b; s_bound_buf_valid[ti] = 1; }
+		if (gl_cache_on() && ti >= 0) { s_bound_buf[ti] = b; s_bound_buf_valid[ti] = 1; }
 	}
 	struct mapping *m = find_buf(b);
 	if (m || !create) return m;
@@ -386,9 +392,10 @@ static void t_glUnmapBuffer(uint32_t *args, struct hres *r)
 	struct mapping *m = mapping_for(A(0), 0);
 	if (m && m->write && !(m->explicit_flush && m->flushed))
 		memcpy(m->host, G2H(m->shadow), m->size);
-	if (m && m->write) {
-		if (A(0) == GL_ELEMENT_ARRAY_BUFFER && m->ibo_copy && m->size <= m->ibo_bytes)
-			memcpy(m->ibo_copy, G2H(m->shadow), m->size);
+	if (m && m->write && m32_telltale_mode) {
+		if (A(0) == GL_ELEMENT_ARRAY_BUFFER && m->ibo_copy &&
+		    (uint64_t)m->off + (uint64_t)m->size <= m->ibo_bytes)
+			memcpy(m->ibo_copy + m->off, G2H(m->shadow), m->size);
 		batch_invalidate_buf(m->buf);
 	}
 	if (m) m->host = NULL;
@@ -497,9 +504,6 @@ static struct hfn h_glColorMask_ui = R("_glColorMask", t_glColorMask_ui);
 
 // Safe GL state shadow cache (Telltale-only; disabled inside display lists and
 // invalidated across glNewList/glEndList/glCallList/glCallLists/glPopAttrib)
-static int     s_in_dlist = 0;
-static inline int gl_cache_on(void) { return m32_telltale_mode && !s_in_dlist; }
-
 static GLuint  s_cur_prog = 0xffffffffu;
 static GLuint  s_cur_vao  = 0xffffffffu;
 static GLenum  s_cur_active_tex = 0;
@@ -541,6 +545,7 @@ void m32_gl_invalidate_state_cache(void)
 {
 	extern int m32_gl_batch_pending;
 	if (m32_gl_batch_pending) m32_gl_flush_batch();
+	batch_reset_active();
 	s_cur_prog = 0xffffffffu;
 	s_cur_vao = 0xffffffffu;
 	s_cur_active_tex = 0;
@@ -720,6 +725,18 @@ static char *patch_twd_batch_glsl(GLuint sh, const char *src)
 	return out;
 }
 
+static void batch_clear_shader(GLuint sh)
+{
+	if (sh < BATCH_SH_MAX) s_sh_batch[sh] = 0;
+}
+
+static void batch_reset_active(void)
+{
+	s_bprog = NULL;
+	s_pV37_valid = 0; s_pV37_dirty = 0;
+	s_pV52_valid = 0; s_pV52_dirty = 0;
+}
+
 static void batch_free_vao(GLuint vao)
 {
 	if (vao >= BATCH_VAO_MAX) return;
@@ -733,7 +750,7 @@ static void batch_free_vao(GLuint vao)
 
 static void batch_invalidate_buf(GLuint buf)
 {
-	if (!buf) return;
+	if (!buf || !m32_telltale_mode) return;
 	for (uint32_t i = 0; i < BATCH_VAO_MAX; i++) {
 		struct vao_qid *v = &s_vq[i];
 		if (!v->inited) continue;
@@ -745,13 +762,17 @@ static void batch_invalidate_buf(GLuint buf)
 		if (!hit) continue;
 		if (v->exp_vao) { glDeleteVertexArraysAPPLE(1, &v->exp_vao); v->exp_vao = 0; }
 		if (v->exp_vbo) { glDeleteBuffers(1, &v->exp_vbo); v->exp_vbo = 0; }
-		if (vbo_hit && ++v->vbo_updates > 2) {
+		uint8_t prev_up = v->vbo_updates;
+		if (vbo_hit) prev_up++;
+		if (vbo_hit && prev_up > 2) {
 			free(v->ents); v->ents = NULL;
+			v->vbo_updates = prev_up;
 			v->failed = 1;
 			continue;
 		}
 		free(v->ents);
 		memset(v, 0, sizeof *v);
+		v->vbo_updates = prev_up;
 	}
 }
 
@@ -1036,7 +1057,7 @@ static void f_glDrawRangeElements(uint32_t *a, struct hres *r)
 {
 	(void)r;
 	struct batch_prog *p = s_bprog;
-	if (p && p->ready && a[0] == GL_TRIANGLES && a[3] >= 6 && a[3] <= BATCH_MAX_CNT && (a[3] % 3u) == 0 &&
+	if (!s_in_dlist && p && p->ready && a[0] == GL_TRIANGLES && a[3] >= 6 && a[3] <= BATCH_MAX_CNT && (a[3] % 3u) == 0 &&
 	    a[4] == GL_UNSIGNED_SHORT && s_pV37_valid && (!p->has_V52 || s_pV52_valid) &&
 	    s_cur_vao > 0 && s_cur_vao < BATCH_VAO_MAX) {
 		uintptr_t off = (uintptr_t)a[5];
@@ -1115,6 +1136,7 @@ static void f_glBindBuffer(uint32_t *a, struct hres *r)
 	(void)r;
 	int ti = buf_target_idx(a[0]);
 	if (m32_telltale_mode && ti == 1 && s_cur_vao > 0 && s_cur_vao < BATCH_VAO_MAX) {
+		if (s_vq[s_cur_vao].inited && s_vq[s_cur_vao].ibo != a[1]) batch_free_vao(s_cur_vao);
 		s_vao_ibo[s_cur_vao] = a[1];
 	}
 	if (gl_cache_on() && ti >= 0) {
@@ -1232,7 +1254,7 @@ static void f_glUniform4fv(uint32_t *a, struct hres *r)
 {
 	(void)r;
 	struct batch_prog *p = s_bprog;
-	if (p && p->ready && p->has_V52 && (GLint)a[0] == p->loc_V52 && (GLsizei)a[1] == 1) {
+	if (!s_in_dlist && p && p->ready && p->has_V52 && (GLint)a[0] == p->loc_V52 && (GLsizei)a[1] == 1) {
 		memcpy(s_pV52, (const void *)(uintptr_t)a[2], 16);
 		s_pV52_valid = 1;
 		s_pV52_dirty = 1;
@@ -1251,7 +1273,7 @@ static void f_glUniformMatrix4fv(uint32_t *a, struct hres *r)
 {
 	(void)r;
 	struct batch_prog *p = s_bprog;
-	if (p && p->ready && (GLint)a[0] == p->loc_V37 && (GLsizei)a[1] == 1) {
+	if (!s_in_dlist && p && p->ready && (GLint)a[0] == p->loc_V37 && (GLsizei)a[1] == 1) {
 		memcpy(s_pV37, (const void *)(uintptr_t)a[3], 64);
 		s_pV37_tr = (GLboolean)a[2];
 		s_pV37_valid = 1;
@@ -1342,6 +1364,12 @@ static void f_glStencilMask(uint32_t *a, struct hres *r)
 		s_cur_smask = a[0]; s_cur_smask_valid = 1;
 	}
 	glStencilMask(a[0]);
+}
+static void f_glStencilMaskSeparate(uint32_t *a, struct hres *r)
+{
+	(void)r;
+	s_cur_smask_valid = 0;
+	glStencilMaskSeparate(a[0], a[1]);
 }
 static void f_glClear(uint32_t *a, struct hres *r) { (void)r; glClear(a[0]); }
 static void f_glClearColor(uint32_t *a, struct hres *r)
@@ -1458,6 +1486,7 @@ static struct hfn gl_fast[] = {
 	R("_glCullFace", f_glCullFace),
 	R("_glFrontFace", f_glFrontFace),
 	R("_glStencilMask", f_glStencilMask),
+	R("_glStencilMaskSeparate", f_glStencilMaskSeparate),
 	R("_glClear", f_glClear),
 	R("_glClearColor", f_glClearColor),
 	R("_glClearDepth", f_glClearDepth),

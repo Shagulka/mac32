@@ -628,7 +628,7 @@ static void call_host(id target, Class super_cls, SEL hsel, const char *selname,
 		gl_note_context(CGLGetCurrentContext());
 		return;
 	}
-	if (m32_telltale_mode && !strcmp(selname, "initWithAttributes:") && [target isKindOfClass:[NSOpenGLPixelFormat class]] && ga[0]) {
+	if (!super_cls && m32_telltale_mode && !strcmp(selname, "initWithAttributes:") && [target isKindOfClass:[NSOpenGLPixelFormat class]] && ga[0]) {
 		const uint32_t *src = G2H(ga[0]);
 		NSOpenGLPixelFormatAttribute clean[128];
 		int i = 0, k = 0, stripped = 0, has_norec = 0, had_fs = 0;
@@ -654,7 +654,7 @@ static void call_host(id target, Class super_cls, SEL hsel, const char *selname,
 		r->rax = objc_wrap(res);
 		return;
 	}
-	if (m32_telltale_mode && !strcmp(selname, "initWithFormat:shareContext:") && [target isKindOfClass:[NSOpenGLContext class]]) {
+	if (!super_cls && m32_telltale_mode && !strcmp(selname, "initWithFormat:shareContext:") && [target isKindOfClass:[NSOpenGLContext class]]) {
 		NSOpenGLPixelFormat *fmt = objc_unwrap(ga[0]);
 		NSOpenGLContext *share = objc_unwrap(ga[1]);
 		NSOpenGLContext *ctx = [(NSOpenGLContext *)target initWithFormat:fmt shareContext:share];
@@ -671,17 +671,17 @@ static void call_host(id target, Class super_cls, SEL hsel, const char *selname,
 		r->rax = objc_wrap(ctx);
 		return;
 	}
-	if (m32_telltale_mode && !strcmp(selname, "setFullScreen") && [target isKindOfClass:[NSOpenGLContext class]]) {
+	if (!super_cls && m32_telltale_mode && !strcmp(selname, "setFullScreen") && [target isKindOfClass:[NSOpenGLContext class]]) {
 		m32_fs_enter(target);
 		return;
 	}
-	if (m32_telltale_mode && !strcmp(selname, "clearDrawable") && [target isKindOfClass:[NSOpenGLContext class]]) {
+	if (!super_cls && m32_telltale_mode && !strcmp(selname, "clearDrawable") && [target isKindOfClass:[NSOpenGLContext class]]) {
 		int was_fs = m32_fs_is_ctx(target);
 		[(NSOpenGLContext *)target clearDrawable];
 		if (was_fs) m32_fs_exit();
 		return;
 	}
-	if ((m32_telltale_mode || m32_metal_wants_present()) && !strcmp(selname, "flushBuffer") && [target isKindOfClass:[NSOpenGLContext class]]) {
+	if (!super_cls && (m32_telltale_mode || m32_metal_wants_present()) && !strcmp(selname, "flushBuffer") && [target isKindOfClass:[NSOpenGLContext class]]) {
 		m32_metal_present_nsgl(target);
 		return;
 	}
