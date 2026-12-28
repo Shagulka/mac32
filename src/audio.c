@@ -304,7 +304,7 @@ static OSStatus unit_render(void *ud, AudioUnitRenderActionFlags *flags, const A
 	return s;
 }
 
-static void t_FindNextComponent(uint32_t *args, struct hres *r)
+void t_FindNextComponent(uint32_t *args, struct hres *r)
 {
 	// (Component previous, ComponentDescription *): the description has the
 	// same five UInt32s as AudioComponentDescription. Programs from before
@@ -319,20 +319,20 @@ static void t_FindNextComponent(uint32_t *args, struct hres *r)
 	AudioComponent c = AudioComponentFindNext(A(0) ? hobj_unwrap(A(0)) : NULL, &d);
 	RET(c ? hobj_wrap(c) : 0);
 }
-static void t_OpenAComponent(uint32_t *args, struct hres *r)
+void t_OpenAComponent(uint32_t *args, struct hres *r)
 {
 	AudioComponentInstance u = NULL;
 	OSStatus s = A(0) ? AudioComponentInstanceNew(hobj_unwrap(A(0)), &u) : -50;
 	*(g32 *)G2H(A(1)) = s ? 0 : hobj_wrap(u);
 	RET(s);
 }
-static void t_OpenComponent(uint32_t *args, struct hres *r)
+void t_OpenComponent(uint32_t *args, struct hres *r)
 {
 	AudioComponentInstance u = NULL;
 	OSStatus s = A(0) ? AudioComponentInstanceNew(hobj_unwrap(A(0)), &u) : -50;
 	RET(s ? 0 : hobj_wrap(u));
 }
-static void t_CloseComponent(uint32_t *args, struct hres *r)
+void t_CloseComponent(uint32_t *args, struct hres *r)
 {
 	if (!A(0)) { RET(-50); return; }
 	AudioUnit u = hobj_unwrap(A(0));

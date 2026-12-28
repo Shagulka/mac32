@@ -297,6 +297,9 @@ int mac32_fsspec_path(const void *spec, char *buf, size_t len)
 	return n < 0 || (size_t)n >= len ? paramErr : noErr;
 }
 
+int mac32_fsspec_make(const char *path, void *spec) { return fsspec_make(path, spec); }
+int mac32_fsspec_dir(const char *dir) { return fsspec_dir_index(dir); }
+
 static int w_FSpMakeFSRef(const void *spec, FSRef *ref)
 {
 	char path[PATH_MAX];
@@ -369,7 +372,7 @@ static const struct { uint32_t bit; uint16_t off, size, host; } catmap[] = {
 // The catalog info is converted field by field; the name and parent FSRef
 // (80 opaque bytes) have the same layout on both sides. The host cannot make
 // an FSSpec, so mac32 makes the stand-in from the item's path.
-static int w_FSGetCatalogInfo(const FSRef *ref, uint32_t which, void *info, void *outName, void *spec, FSRef *parent)
+int w_FSGetCatalogInfo(const FSRef *ref, uint32_t which, void *info, void *outName, void *spec, FSRef *parent)
 {
 	FSCatalogInfo ci;
 	memset(&ci, 0, sizeof ci);

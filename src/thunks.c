@@ -57,6 +57,17 @@ void thunk_register(struct hfn *list, size_t n)
 	}
 }
 
+// Same, but an entry that is there already gives way: the Toolbox parts that
+// come in only with Apple's own QuickTime (toolbox.c). Runs before any image loads.
+void thunk_override(struct hfn *list, size_t n)
+{
+	for (size_t i = 0; i < n; i++) {
+		struct hfn *f = hfind(list[i].name);
+		if (f) *f = list[i];
+		else hadd(&list[i]);
+	}
+}
+
 static g32 bind_entry(struct hfn *f)
 {
 	if (f->kind == 'D') {
@@ -116,6 +127,17 @@ static __thread uint32_t cur_idx;
 void guest_backtrace(g32 ret, g32 ebp);
 static void call_missing(uint32_t *args, struct hres *r)
 {
+	// Say so once, answer 0 and go on: with MAC32_MISSING=log, to list what a
+	// program needs, and always when Apple's own QuickTime asks. It has many
+	// calls it can do without, and ending the program would lose the user's work.
+	static int go_on = -1;
+	if (go_on < 0) { const char *e = getenv("MAC32_MISSING"); go_on = e && !strcmp(e, "log"); }
+	if (go_on || macho_in_quicktime(args[-1])) {
+		struct hfn *h = table[cur_idx];
+		if (!h->ctx) { h->ctx = h; fprintf(stderr, "[mac32] MISSING %s, from %s\n", h->name, macho_addr_name(args[-1], &(g32){0})); }
+		r->rax = 0;
+		return;
+	}
 	(void)r;
 	// host-call frame: [ebx][edi][esi][ebp][idx][ret][args...]
 	fprintf(stderr, "[mac32] guest called unimplemented function %s\n", table[cur_idx]->name);
@@ -348,4 +370,12 @@ void thunks_init(void)
 	thunks_carbon_init();
 	thunks_qd_init();
 	thunks_qt_init();
+	thunks_toolbox_init();		// these do nothing without MAC32_QUICKTIME
+	thunks_tbfiles_init();
+	thunks_tbquickdraw_init();
+	thunks_tbmisc_init();
+	thunks_tbcoll_init();
+	thunks_tbmedia_init();
+	thunks_tbapp_init();
+	thunks_tbmovieview_init();
 }

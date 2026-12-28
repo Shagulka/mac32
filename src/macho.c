@@ -473,6 +473,49 @@ static struct image *find_loaded(const char *rp)
 
 static int exists(const char *p) { struct stat s; return stat(p, &s) == 0 && S_ISREG(s.st_mode); }
 
+// Apple's own 32-bit QuickTime 7, if the user has unpacked one: MAC32_QUICKTIME
+// names the folder that holds its System/Library. macOS has no 32-bit half of
+// these libraries, so a program (or QuickTime itself) that links with them gets
+// the real ones. Every other system library still comes from the host.
+const char *macho_quicktime_root(void)
+{
+	static const char *root;
+	static int asked;
+	if (!asked) {
+		asked = 1;
+		root = getenv("MAC32_QUICKTIME");
+		if (root && !*root) root = NULL;
+	}
+	return root;
+}
+static int quicktime_lib(const char *name, char *out)
+{
+	static const char *const own[] = { "/QuickTime.framework/", "/CoreMediaPrivate.framework/", "/CoreAUC.framework/",
+		"/CoreMediaIOServicesPrivate.framework/", "/CoreMediaAuthoringPrivate.framework/",
+		"/System/Library/QuickTime/" };
+	const char *root = macho_quicktime_root();
+	if (!root || strncmp(name, "/System/", 8)) return 0;
+	for (size_t i = 0; i < sizeof own / sizeof own[0]; i++)
+		if (strstr(name, own[i])) {
+			snprintf(out, PATH_MAX, "%s%s", root, name);
+			return exists(out);
+		}
+	return 0;
+}
+
+int macho_in_quicktime(g32 a)
+{
+	const char *root = macho_quicktime_root();
+	if (!root) return 0;
+	char rp[PATH_MAX];
+	size_t n = realpath(root, rp) ? strlen(rp) : 0;
+	for (struct image *img = images; n && img; img = img->next)
+		if (a >= img->lo + (g32)img->slide && a < img->hi + (g32)img->slide)
+			return !strncmp(img->path, rp, n) || !strncmp(img->path, root, strlen(root));
+	return 0;
+}
+int macho_is_quicktime(const char *path) { char p[PATH_MAX]; return quicktime_lib(path, p); }
+
 static int is_system(const char *n)
 {
 	return !strncmp(n, "/usr/lib/", 9) || !strncmp(n, "/System/", 8) ||
@@ -496,6 +539,7 @@ static int find_dylib(struct image *from, const char *name, char *out)
 		snprintf(out, PATH_MAX, "%s/%s", main_image->dir, name + 17);
 		return exists(out);
 	}
+	if (quicktime_lib(name, out)) return 1;
 	if (name[0] != '@') {
 		snprintf(out, PATH_MAX, "%s", name);
 		return exists(out) && !is_system(name);

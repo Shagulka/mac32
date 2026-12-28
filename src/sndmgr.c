@@ -299,7 +299,10 @@ static void t_SndChannelStatus(uint32_t *args, struct hres *r)
 static void t_upp(uint32_t *args, struct hres *r) { RET(A(0)); }
 static void t_noop(uint32_t *args, struct hres *r) { (void)args; RET(0); }
 
+static void t_unknown_info(uint32_t *args, struct hres *r) { (void)args; RET(-231); }	// siUnknownInfoType
+
 static struct hfn snd[] = {
+	R("_SndSetInfo", t_unknown_info), R("_SndGetInfo", t_unknown_info),
 	R("_SndNewChannel", t_SndNewChannel), R("_SndDisposeChannel", t_SndDisposeChannel),
 	R("_SndDoCommand", t_SndDoCommand), R("_SndDoImmediate", t_SndDoImmediate),
 	R("_SndChannelStatus", t_SndChannelStatus),
