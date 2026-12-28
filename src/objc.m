@@ -1422,6 +1422,25 @@ static void pose_as(Class poser, g32 gtarget)
 	}
 }
 
+// AppKit turns an old combo box's list into a view-based table as it unpacks
+// one, and compares the column's identifier as a string. Interface Builder
+// once wrote a number there (MPEG Streamclip's nib); make it a string first.
+static void (*combo_migrate)(id, SEL);
+static void combo_migrate_fixed(NSComboBoxCell *self, SEL sel)
+{
+	Ivar iv = class_getInstanceVariable(NSComboBoxCell.class, "_tableView");
+	NSTableView *t = iv ? object_getIvar(self, iv) : nil;
+	if ([t isKindOfClass:NSTableView.class])
+		for (NSTableColumn *c in t.tableColumns)
+			if (c.identifier && ![(id)c.identifier isKindOfClass:NSString.class]) c.identifier = [(id)c.identifier description];
+	combo_migrate(self, sel);
+}
+static void old_nibs(void)
+{
+	Method m = class_getInstanceMethod(NSComboBoxCell.class, NSSelectorFromString(@"_migrateTableViewToViewBasedIfNeeded"));
+	if (m && !combo_migrate) combo_migrate = (void (*)(id, SEL))method_setImplementation(m, (IMP)combo_migrate_fixed);
+}
+
 // NSApplicationMain(argc, argv): the principal class's shared app, the main
 // nib, then the run loop
 static void t_NSApplicationMain(uint32_t *args, struct hres *r)
@@ -1434,6 +1453,7 @@ static void t_NSApplicationMain(uint32_t *args, struct hres *r)
 	if (app_poser && [app_poser isSubclassOfClass:c]) c = app_poser;
 	NSApplication *app = [c sharedApplication];
 	NSString *nib = [b objectForInfoDictionaryKey:@"NSMainNibFile"];
+	old_nibs();
 	LOG("objc: NSApplicationMain: %s, nib %s\n", class_getName(c), nib ? nib.UTF8String : "(none)");
 	if (nib && ![b loadNibNamed:nib owner:app topLevelObjects:nil])
 		LOG("objc: could not load the main nib %s\n", nib.UTF8String);
