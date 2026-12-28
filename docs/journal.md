@@ -300,6 +300,13 @@ when the variable is set.
   they made all sound silent, with no error.
 - **Aliases.** An alias to a file that does not exist yet returns `fnfErr` (-43) but
   still fills in the alias or the `FSSpec`. Export and Save As depend on that.
+- **Garbage collection.** QuickTime reads `kCFUseCollectableAllocator`. With no such
+  value it read a stub's code, took it for "on", and gave its classes' finalize
+  functions to the collector. No frame's buffer was freed, so an export ran out
+  of 32-bit memory in seconds. The value is 0, like the other data in `tbmisc.m`.
+- **Decoder records.** The H.264 decoder opens again for almost every frame. It
+  gets its record from `vm_allocate` and frees it with `mach_vm_deallocate`, so
+  that call must free.
 - **Not faults.** QuickTime does not export a muxed MPEG-1 file as WAVE (-2004). It
   refuses MPEG-1 files with mono sound over 192 kbit/s (-2048), which the MPEG-1
   standard does not allow; ffmpeg's default for mono is 384. It has no MPEG-2
@@ -308,8 +315,11 @@ when the variable is set.
 `mac32 check` reads only the program's own imports, so it does not show what
 QuickTime needs. `MAC32_MISSING=log` does.
 
-Not tested: text over the video (`DrawText`), long files, and any program but
-MPEG Streamclip.
+A ten-minute 640x480 H.264 export keeps all 15,000 frames, and memory holds near
+1,065 MB. `MAC32_MEMSTATS=10` shows it.
+
+`DrawText` works in a small test program; MPEG Streamclip has not used it yet. No
+other program has run with QuickTime 7.
 
 ## File records
 

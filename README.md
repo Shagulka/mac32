@@ -21,7 +21,7 @@ videos, mouse, keyboard, saves and Steam.
 | Portal, Half-Life 2 (Nov 2024 Mac builds) | Menus and maps load. Valve's build cannot make fonts; mac32 patches that in memory (see [Game patches](#game-patches)). Sound and a full playthrough not tested. |
 | Counter-Strike 1.6 | Plays online on official VAC-secured servers, and on servers you host yourself. Some menu background tiles draw as black stripes. |
 | Counter-Strike: Source (last Mac build) | Does not run. Valve's last Mac download is inconsistent: its game code was built against an older engine library (`tier0`) than the one it ships with, so it cannot run on any Mac as downloaded. mac32 gets it as far as starting the game code (a launcher patch, Half-Life 2's borrowed `hl2_osx`, older Steam interfaces). |
-| MPEG Streamclip 1.9.3 beta 8 | Opens, plays, trims and converts MOV, MP4, DV and MPEG-1 files. Needs [Apple's QuickTime 7](#quicktime-7). MPEG-2 video does not play. Tested with short clips only. |
+| MPEG Streamclip 1.9.3 beta 8 | Opens, plays, trims and converts MOV, MP4, DV and MPEG-1 files. Needs [Apple's QuickTime 7](#quicktime-7). MPEG-2 video does not play. The longest test so far is a ten-minute export. |
 | ScummVM 1.1.1 | Runs games: Beneath a Steel Sky plays its intro. |
 | Tux Paint 0.9.21 | Starts and draws its full interface. |
 | DOSBox 0.74 | Starts, draws the DOS prompt and starts its sound. Keyboard not tested yet. |
