@@ -418,6 +418,7 @@ static void t_dlopen(uint32_t *args, struct hres *r)
 static void t_dlsym(uint32_t *args, struct hres *r)
 {
 	char nm[512];
+	dlerr[0] = 0;			// each call starts with no error, as in dyld
 	snprintf(nm, sizeof nm, "_%s", (char *)G2H(A(1)));
 	g32 h = A(0), a;
 	if (h == 0xfffffffe || h == 0xfffffffd || h == 0xfffffffb)	// RTLD_DEFAULT/NEXT/SELF
