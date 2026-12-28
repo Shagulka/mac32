@@ -254,6 +254,8 @@ static void t_S64Compare(uint32_t *args, struct hres *r) { int64_t a = (int64_t)
 static void t_U64Compare(uint32_t *args, struct hres *r) { uint64_t a = (uint64_t)A(1) << 32 | A(0), b = (uint64_t)A(3) << 32 | A(2); RET(a < b ? -1 : a > b); }
 static void t_UpperString(uint32_t *args, struct hres *r) { uint8_t *s = G2H(A(0)); for (int i = 1; i <= s[0]; i++) if (s[i] >= 'a' && s[i] <= 'z') s[i] -= 32; RET(0); }
 static void t_ICfail(uint32_t *args, struct hres *r) { (void)args; RET(-666); }	// Internet Config is gone: no such setting
+// (task, 64-bit address, 64-bit size): the decoders free what vm_allocate gave them
+static void t_mach_vm_deallocate(uint32_t *args, struct hres *r) { if (A(1) && !A(2)) low_free(A(1)); RET(0); }
 static void t_param(uint32_t *args, struct hres *r) { (void)args; RET(-50); }
 static void t_NoResourceList(uint32_t *args, struct hres *r) { if (A(6)) P32(A(6)) = 0; RET(-192); }
 
@@ -406,7 +408,23 @@ static struct hfn misc[] = {
 	R("_GetForkPhysicalInfo", t_param), R("_GetComponentPublicResourceList", t_NoResourceList),
 	R("_CFDataCreate", t_CFDataCreate), R("_CFDataCreateMutable", t_CFDataCreateMutable), R("_CFDataCreateMutableCopy", t_CFDataCreateMutableCopy),
 	R("_CFDataCreateCopy", t_CFDataCreateCopy), R("_CFDataGetBytePtr", t_CFDataGetBytePtr), R("_CFDataGetMutableBytePtr", t_CFDataGetBytePtr),
-	R("_DTCurrentContextIsDeferredTask", t_no), R("_mach_vm_deallocate", t_no),	// the second leaks a little; nothing reads it again
+	R("_DTCurrentContextIsDeferredTask", t_no), R("_mach_vm_deallocate", t_mach_vm_deallocate),
 	R("__MPIsFullyInitialized", t_yes),
 };
-void thunks_tbmisc_init(void) { if (macho_quicktime_root()) OVERRIDE(misc); }
+
+// Values QuickTime reads out of the system's libraries. A program or library
+// that asks for a value mac32 does not have reads the stub's code instead, so
+// a zero must be here too: with kCFUseCollectableAllocator on, QuickTime hands
+// its classes' finalize functions to the garbage collector, and no frame's
+// buffer is ever freed.
+static void init_zero(g32 a) { P32(a) = 0; }
+static void init_pi(g32 a) { long double v = 3.14159265358979323846264338327950288L; memcpy(G2H(a), &v, 10); }
+static void init_since1970(g32 a) { double v = 978307200; memcpy(G2H(a), &v, 8); }
+static void init_pagesize(g32 a) { P32(a) = 4096; }
+static double w_nan(const char *s) { return nan(s); }
+static struct hfn values[] = {
+	D("_kCFUseCollectableAllocator", 4, init_zero), D("_pi", 16, init_pi), D("_vm_page_size", 4, init_pagesize),
+	D("_kCFAbsoluteTimeIntervalSince1970", 8, init_since1970), D("_kCFTypeSetCallBacks", 24, init_zero),
+	G("_nan", w_nan, "d:p"),
+};
+void thunks_tbmisc_init(void) { if (macho_quicktime_root()) { OVERRIDE(misc); OVERRIDE(values); } }
