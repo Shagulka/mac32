@@ -173,6 +173,7 @@ trace.
 | `MAC32_JOINLOG=1` | Log thread joins and where a stuck thread waits |
 | `MAC32_HEAPCHECK=1` | Poison freed blocks to catch writes after free |
 | `MAC32_NSAPP_GUESS=0` | Do not switch NSApp to an NSApplication subclass just because a library defines one (use when a game's window events act oddly) |
+| `MAC32_GL_RING=0` | Send every OpenGL call to the host by itself instead of in batches (to tell a batching bug from another) |
 | `MAC32_NOPATCH=1` | Turn the game patches off (to tell a loader bug from a patch bug) |
 | `MAC32_STEAMARGS=name` | Log the raw arguments of Steam methods whose names contain this |
 | `MAC32_EXE_AS=path` | Tell the program it was started from this path (used to run a Source game with another game's launcher) |

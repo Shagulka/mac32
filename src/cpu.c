@@ -1,6 +1,6 @@
 // CPU glue: the 32-bit code selector, the low trampoline page, import stubs,
 // guest stacks per thread, and calls in both directions.
-#include "mac32.h"
+#include "thunks.h"
 #include <string.h>
 #include <stdarg.h>
 #include <pthread.h>
@@ -40,17 +40,21 @@ static const struct { const char *name; char *fast, *slow; } fast_fn[] = {
 	{ "_sqrt", g32_sqrt }, { "_floor", g32_floor }, { "_ceil", g32_ceil }, { "_fabs", g32_fabs },
 };
 
+g32 cpu_tramp_addr(const char *sym) { return TADDR(sym); }
+void cpu_slow_jump(const char *slow, g32 stub)
+{
+	g32 at = TADDR(slow);
+	int32_t rel = (int32_t)(stub - (at + 5));
+	memcpy(G2H(at + 1), &rel, 4);
+}
+
 // Asks bind(name, 0) for each function's host stub, points the slow jump at it,
 // and gives bind(name, fast) the 32-bit entry. Before any guest code runs: the
 // jumps are written into code.
 void cpu_fast_init(g32 (*bind)(const char *name, g32 fast))
 {
 	for (size_t i = 0; i < sizeof fast_fn / sizeof fast_fn[0]; i++) {
-		if (fast_fn[i].slow) {
-			g32 at = TADDR(fast_fn[i].slow), stub = bind(fast_fn[i].name, 0);
-			int32_t rel = (int32_t)(stub - (at + 5));
-			memcpy(G2H(at + 1), &rel, 4);
-		}
+		if (fast_fn[i].slow) cpu_slow_jump(fast_fn[i].slow, bind(fast_fn[i].name, 0));
 		bind(fast_fn[i].name, TADDR(fast_fn[i].fast));
 	}
 }
@@ -62,6 +66,20 @@ static g32 stubs;			// 10-byte "push idx; jmp hostcall" stubs
 static pthread_key_t tsd_key;		// slot read by the trampoline via %gs
 static __thread g32 guest_stack_top;
 
+static pthread_key_t hthread_key;
+uint64_t hthread_off;
+struct hthread *hthread_new(void)
+{
+	struct hthread *t = calloc(1, sizeof *t);
+	if (!t || pthread_setspecific(hthread_key, t)) die("no memory for a thread");
+	return t;
+}
+static void hthread_free(void *t)
+{
+	if (glr_on) glr_thread_end(t);
+	free(t);
+}
+
 // each thread's guest stack goes back when the thread ends (GCD retires
 // idle worker threads all the time, and each one that ran guest code has one)
 static pthread_key_t stack_key;
@@ -69,6 +87,11 @@ static void free_stack(void *base)
 {
 	low_free((g32)(uintptr_t)base);
 	guest_stack_top = 0;	// a guest key destructor that runs later gets a new one
+	struct hthread *t = pthread_getspecific(hthread_key);
+	if (t) {
+		if (glr_on) glr_thread_end(t);	// the ring goes by the stack's address
+		t->win = 0;
+	}
 }
 
 
@@ -154,6 +177,8 @@ void cpu_init(void)
 
 	if (pthread_key_create(&tsd_key, NULL)) die("pthread_key_create");
 	if (pthread_key_create(&stack_key, free_stack)) die("pthread_key_create");
+	if (pthread_key_create(&hthread_key, hthread_free)) die("pthread_key_create");
+	hthread_off = (uint64_t)hthread_key * 8;
 
 	size_t tlen = t_end - t_start;
 	tramp = low_pages((uint32_t)tlen, PROT_READ | PROT_WRITE);
@@ -211,12 +236,13 @@ void cpu_thread_init(uint32_t stack_size)
 	g32 base = low_pages(stack_size, PROT_READ | PROT_WRITE);
 	guest_stack_top = base + stack_size - 64;
 	pthread_setspecific(stack_key, (void *)(uintptr_t)base);
+	hthread()->win = stack_size >= 8 << 20 ? base + stack_size - (8 << 20) : 0;
 }
 
 // Where the next guest call's arguments go: well under the current stack
 // pointer if we are already running on a guest stack (inside a host call),
 // else at the top of this thread's guest stack. The gap must cover what
-// t_call32 pushes below rsp (saved registers + the iretq frame).
+// t_call32 pushes below rsp (saved registers).
 static inline __attribute__((always_inline)) g32 arg_area(int nargs)
 {
 	uintptr_t sp;
@@ -234,7 +260,14 @@ uint64_t gcallv(g32 fn, int nargs, const uint32_t *args, double *st0)
 {
 	g32 esp = arg_area(nargs);
 	if (nargs) memcpy(G2H(esp), args, 4 * (size_t)nargs);
-	return call32(fn, esp, st0);
+	struct hthread *t = hthread();
+	int armed = glr_armed(t);
+	uint64_t v = call32(fn, esp, st0);
+	if (glr_armed(t)) {	// OpenGL calls it made must not wait past the host code we return to
+		glr_flush();
+		if (!armed) glr_disarm(t);
+	}
+	return v;
 }
 
 uint64_t gcall(g32 fn, int nargs, ...)

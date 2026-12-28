@@ -48,8 +48,9 @@ The CRC contains the byte `48` (`dec eax`), which would be a REX prefix in
    works: `i386_set_ldt(16, &desc, 1)` returns 16, selector 0x87. The descriptor
    is a flat 32-bit code segment (type 0x1a, dpl 3, D=1, G=1, limit 0xfffff).
 4. `ljmpl *mem` from 64-bit code does NOT switch to 32-bit mode: the 32-bit `ret`
-   popped 8 bytes. `iretq` with a frame {rip, cs=0x87, rflags, rsp, ss} DOES.
-   Wine does the same (signal_x86_64.c).
+   popped 8 bytes. `iretq` with a frame {rip, cs=0x87, rflags, rsp, ss} DOES
+   (Wine does the same, signal_x86_64.c), and so does `lretq` with {rip, cs},
+   which is 3 ns faster.
 5. `push $0x2b; push eip; lret` leaves 32-bit mode.
 6. Loading ds/es with 0x23 in 64-bit mode is accepted. A nonzero GS is not
    ("setting GS to a nonzero selector is unsupported"), so 32-bit code cannot
@@ -61,9 +62,14 @@ The CRC contains the byte `48` (`dec eax`), which would be a REX prefix in
 10. A host `pthread_exit` inside a 32-bit call wedges Rosetta at 100% CPU. A
     guest `pthread_exit` jumps back to `thread_main` with longjmp instead.
 
-A call from 32-bit code to the host and back costs 53 to 70 ns on the M2 Pro,
-depending on the build, and about 125 ns on an M1 Pro with macOS 26.7.3
-(`mac32 selftest` measures it).
+A call from 32-bit code to the host and back costs about 64 ns on an M1 Pro with
+macOS 26.7.3 (`mac32 selftest` measures it, with a little more around it). It was
+100. The two mode switches alone take 56, and nothing found makes them cheaper.
+The rest was the dispatcher: a `__thread` variable is a function call (5 ns), and
+so is a jump table, near enough. What is kept per thread is now read through
+`%gs` (`struct hthread`). Loading ds and es costs 30 ns, so `t_call32` does it only
+when they are not set yet; a call from the host to 32-bit code went from 128 to
+92 ns.
 
 So `tramp.s` answers the commonest libc calls in 32-bit code (`fast_fn` in
 `cpu.c` lists them), and jumps to the host stub for what it leaves alone: copies
@@ -76,6 +82,20 @@ to the host, so the trace is complete. Measured on the M1 Pro:
 - SSE4.1 (`roundss`) works in 32-bit mode.
 - An `flds` and `fstps` pair costs 36 ns, so a function that returns a float cannot
   take less than that. x87 arithmetic comes on top; compute in SSE.
+
+**OpenGL command ring** (`gl_ring.c`, stubs in `tramp.s`). About 45 void OpenGL
+calls are written to a 64 KB buffer in 32-bit code (10 to 20 ns each) and run
+together at the thread's next host call, whatever that is. The rules that keep the
+order and the data right are at the top of `gl_ring.c`. Two facts shaped it:
+
+- 32-bit code cannot ask which thread it is on, so the stubs compare `esp` with the
+  owner's stack.
+- A draw call may wait only if it reads nothing but buffer objects. The stubs
+  follow the bound buffers for this, per vertex array object.
+
+The Walking Dead's menu scene makes 8,700 OpenGL calls a frame. Host calls of its
+render thread went from 12,500 a frame to 3,800, and the thread's CPU time from 6.0
+to 5.5 ms. The frame rate was at the 60 Hz limit before and after.
 
 How the switch is built: `tramp.s` is copied to a low page. `t_call32` goes from
 64 to 32 bits and nests; the saved host rsp is in a pthread TSD slot.

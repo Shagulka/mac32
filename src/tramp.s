@@ -2,9 +2,9 @@
 # Everything from _t_start to _t_end is copied into a page below 4 GB, so
 # addresses the 32-bit side uses fit in 32 bits. Position-independent only.
 #
-# Rosetta facts (see docs/journal.md): enter 32-bit mode with iretq to an LDT code
-# selector; leave with a far return to 0x2b. ljmp from 64-bit mode does not
-# switch modes.
+# Rosetta facts (see docs/journal.md): enter 32-bit mode with a far return (or
+# iretq, which is slower) to an LDT code selector; leave with a far return to
+# 0x2b. ljmp from 64-bit mode does not switch modes.
 
 	.text
 	.globl _t_start, _t_end, _t_call32, _t_hostcall32
@@ -33,16 +33,20 @@ _t_call32:
 	lea  back32(%rip), %rax
 	movl %eax, (%rsi)		# 32-bit return address
 
-	movzwl _t_ds32(%rip), %eax
-	mov  %ax, %ds
+	movzwl _t_ds32(%rip), %eax	# loading a segment register costs 15 ns
+	mov  %ds, %ecx
+	cmp  %ecx, %eax
+	jne  1f
+	mov  %es, %ecx
+	cmp  %ecx, %eax
+	je   2f
+1:	mov  %ax, %ds
 	mov  %ax, %es
-	pushq %rax			# ss
-	pushq %rsi			# esp
-	pushfq
-	movzwl _t_cs32(%rip), %eax
+2:	movzwl _t_cs32(%rip), %eax
+	mov  %rsi, %rsp			# the frame goes just below esp
 	pushq %rax			# cs
 	pushq %rdi			# eip
-	iretq
+	lretq
 	int3
 
 	.code64
@@ -89,15 +93,11 @@ hostcall64:
 	lea  hostret32_pop4(%rip), %r9
 	test $2, %ecx
 	cmovnz %r9, %r8
-	mov  %rbx, %rsp
-	movzwl _t_ds32(%rip), %ecx
-	pushq %rcx			# ss
-	pushq %rbx			# esp
-	pushfq
 	movzwl _t_cs32(%rip), %ecx
+	mov  %rbx, %rsp
 	pushq %rcx			# cs
 	pushq %r8			# eip
-	iretq
+	lretq
 	int3
 
 # ---- 32-bit code, on its own page --------------------------------------------
@@ -828,6 +828,295 @@ FAST _g32_fabs
 	fldl 4(%esp)
 	ret
 
+# ---- OpenGL command ring -------------------------------------------------------
+# The commonest void OpenGL calls are written to a buffer here and run in one go
+# by gl_ring.c at the thread's next host call. What cannot wait takes the SLOW
+# jump to the ordinary host stub, which runs the waiting commands first, so the
+# order never changes. gl_ring.c explains when the ring may be used.
+#
+# A command: [opcode | size in dwords << 16][the call's arguments][array data].
+# struct glr in gl_ring.c is the control block. Its address is not known here: an
+# instruction that uses it goes through R, which lists the address field (always
+# the last four bytes) for glr_init to add the base to.
+	.set GLR_WR, 0			# where the next command goes
+	.set GLR_END, 4			# the last place a command of any size fits
+	.set GLR_WIN, 8			# lowest esp of the 8 MB in which the owner runs
+	.set GLR_CLIENT, 12		# not 0: vertex arrays may be in client memory
+	.set GLR_ABUF, 16		# bound buffers: a name, 0 unknown, -1 none
+	.set GLR_EBUF, 20
+	.set GLR_VAO, 24		# bound vertex array object, or -1 unknown
+	.set GLR_VAO_EBUF, 64		# GLR_EBUF of each vertex array object
+	.set GLR_NVAO, 4096
+	.set GLR_WINDOW, 8 << 20
+	.set GLR_MAX_COUNT, 64		# largest array count; glr.end leaves room for it
+
+	.pushsection __DATA,__glr_rel
+	.globl _glr_rel, _glr_rel_end
+	.p2align 2
+_glr_rel:
+	.popsection
+	.pushsection __DATA,__glr_cmd
+	.globl _glr_cmd, _glr_cmd_end
+	.p2align 3
+_glr_cmd:
+	.popsection
+
+	.macro R insn:vararg
+	\insn
+77:	.pushsection __DATA,__glr_rel
+	.long 77b - 4 - _t_start
+	.popsection
+	.endm
+
+# the table gl_ring.c reads: {name, stub, slow jump, opcode}
+	.set glr_op, 0
+	.macro GLNAME name, stub
+	.pushsection __DATA,__glr_cmd
+	.quad 78f
+	.long _g32_\stub - _t_start, _g32_\stub\()_slow - _t_start, glr_op, 0
+	.popsection
+	.pushsection __TEXT,__cstring,cstring_literals
+78:	.asciz "_\name"
+	.popsection
+	.endm
+
+# Entry of a stub: ecx = where the command goes, or the slow way out. Each thread's
+# esp tells it from the others (32-bit code has no thread register under Rosetta).
+	.macro GLSTUB name
+	FAST _g32_\name
+	movl %esp, %eax
+	R subl GLR_WIN, %eax
+	R movl GLR_WR, %ecx
+	cmpl $GLR_WINDOW, %eax
+	jae  _g32_\name\()_slow
+	R cmpl GLR_END, %ecx
+	ja   _g32_\name\()_slow
+	.endm
+	.macro GLSTUB_END name, alias
+	SLOW _g32_\name\()_slow
+	GLNAME \name, \name
+	.ifnb \alias
+	GLNAME \alias, \name
+	.endif
+	.set glr_op, glr_op + 1
+	.endm
+
+# store the header and n argument dwords, and move the write pointer past them
+	.macro GLPUT n
+	.if \n == 1
+	movl 4(%esp), %eax
+	movl %eax, 4(%ecx)
+	.elseif \n < 4
+	movq 4(%esp), %xmm0
+	movq %xmm0, 4(%ecx)
+	.if \n == 3
+	movl 12(%esp), %eax
+	movl %eax, 12(%ecx)
+	.endif
+	.else
+	movups 4(%esp), %xmm0
+	movups %xmm0, 4(%ecx)
+	.if \n == 5
+	movl 20(%esp), %eax
+	movl %eax, 20(%ecx)
+	.elseif \n == 6
+	movq 20(%esp), %xmm0
+	movq %xmm0, 20(%ecx)
+	.endif
+	.endif
+	movl $(glr_op | (\n + 1) << 16), (%ecx)
+	addl $(4 * \n + 4), %ecx
+	R movl %ecx, GLR_WR
+	.endm
+
+	.macro GLCMD name, n, alias
+	GLSTUB \name
+	GLPUT \n
+	ret
+	GLSTUB_END \name, \alias
+	.endm
+
+# glUniform<dw>{f,i}v(location, count, data)
+	.macro GLUNIFORM name, dw, alias
+	GLSTUB \name
+	movl 8(%esp), %eax
+	decl %eax
+	cmpl $GLR_MAX_COUNT, %eax	# also 0 and negative: the driver's business
+	jae  _g32_\name\()_slow
+	incl %eax
+	imull $\dw, %eax, %eax		# dwords of data
+	leal 4(%eax), %edx
+	shll $16, %edx
+	addl $glr_op, %edx
+	movl %edx, (%ecx)
+	movq 4(%esp), %xmm0
+	movq %xmm0, 4(%ecx)
+	movl 12(%esp), %edx
+	addl $16, %ecx
+	movl %ecx, -4(%ecx)		# data is here now
+	jmp  glr_copy
+	GLSTUB_END \name, \alias
+	.endm
+
+# glUniformMatrix<n>fv(location, count, transpose, data)
+	.macro GLMATRIX name, dw, alias
+	GLSTUB \name
+	movl 8(%esp), %eax
+	decl %eax
+	cmpl $GLR_MAX_COUNT, %eax
+	jae  _g32_\name\()_slow
+	incl %eax
+	imull $\dw, %eax, %eax
+	leal 5(%eax), %edx
+	shll $16, %edx
+	addl $glr_op, %edx
+	movl %edx, (%ecx)
+	movups 4(%esp), %xmm0
+	movups %xmm0, 4(%ecx)
+	movl 16(%esp), %edx
+	addl $20, %ecx
+	movl %ecx, -4(%ecx)
+	jmp  glr_copy
+	GLSTUB_END \name, \alias
+	.endm
+
+# copy eax dwords from edx to ecx, and end the command there
+	.p2align 4
+glr_copy:
+	subl $4, %eax
+	jb   2f
+1:	movups (%edx), %xmm0
+	movups %xmm0, (%ecx)
+	addl $16, %edx
+	addl $16, %ecx
+	subl $4, %eax
+	jae  1b
+2:	addl $4, %eax
+	jz   4f
+3:	movss (%edx), %xmm0
+	movss %xmm0, (%ecx)
+	addl $4, %edx
+	addl $4, %ecx
+	decl %eax
+	jnz  3b
+4:	R movl %ecx, GLR_WR
+	ret
+
+	GLUNIFORM glUniform4fv, 4, glUniform4fvARB
+	GLUNIFORM glUniform3fv, 3, glUniform3fvARB
+	GLUNIFORM glUniform2fv, 2, glUniform2fvARB
+	GLUNIFORM glUniform1fv, 1, glUniform1fvARB
+	GLUNIFORM glUniform1iv, 1, glUniform1ivARB
+	GLMATRIX glUniformMatrix4fv, 16, glUniformMatrix4fvARB
+	GLMATRIX glUniformMatrix3fv, 9, glUniformMatrix3fvARB
+	GLCMD glUniform1f, 2, glUniform1fARB
+	GLCMD glUniform1i, 2, glUniform1iARB
+	GLCMD glUseProgram, 1, glUseProgramObjectARB
+	GLCMD glBindTexture, 2
+	GLCMD glActiveTexture, 1, glActiveTextureARB
+	GLCMD glTexParameteri, 3
+	GLCMD glEnable, 1
+	GLCMD glDisable, 1
+	GLCMD glViewport, 4
+	GLCMD glScissor, 4
+	GLCMD glDepthRange, 4
+	GLCMD glDepthMask, 1
+	GLCMD glDepthFunc, 1
+	GLCMD glCullFace, 1
+	GLCMD glFrontFace, 1
+	GLCMD glStencilMask, 1
+	GLCMD glStencilMaskSeparate, 2
+	GLCMD glStencilFunc, 3
+	GLCMD glStencilOp, 3
+	GLCMD glAlphaFunc, 2
+	GLCMD glBlendFunc, 2
+	GLCMD glBlendFuncSeparate, 4
+	GLCMD glBlendEquation, 1
+	GLCMD glColorMask, 4
+	GLCMD glPolygonOffset, 2
+	GLCMD glClear, 1
+	GLCMD glClearColor, 4
+	GLCMD glClearDepth, 2
+	GLCMD glBindFramebufferEXT, 2
+	GLCMD glFramebufferTexture2DEXT, 5
+	GLCMD glFramebufferRenderbufferEXT, 4
+	GLCMD glEnableVertexAttribArray, 1, glEnableVertexAttribArrayARB
+	GLCMD glDisableVertexAttribArray, 1, glDisableVertexAttribArrayARB
+
+# The bound buffers decide whether a pointer is an offset into a buffer or client
+# memory, which the program may change right after the call. So the stubs keep
+# track of them, and draw calls wait only when they read nothing but buffers.
+	GLSTUB glBindBuffer
+	GLPUT 2
+	movl 4(%esp), %eax
+	movl 8(%esp), %edx
+	testl %edx, %edx
+	jnz  1f
+	decl %edx			# none
+1:	cmpl $0x8892, %eax		# GL_ARRAY_BUFFER
+	jne  2f
+	R movl %edx, GLR_ABUF
+	ret
+2:	cmpl $0x8893, %eax		# GL_ELEMENT_ARRAY_BUFFER, part of the VAO
+	jne  3f
+	R movl %edx, GLR_EBUF
+	R movl GLR_VAO, %eax
+	cmpl $GLR_NVAO, %eax
+	jae  3f
+	R movl %edx, GLR_VAO_EBUF(,%eax,4)
+3:	ret
+	GLSTUB_END glBindBuffer, glBindBufferARB
+
+	GLSTUB glBindVertexArrayAPPLE
+	GLPUT 1
+	R movl %eax, GLR_VAO
+	xorl %edx, %edx
+	cmpl $GLR_NVAO, %eax
+	jae  1f
+	R movl GLR_VAO_EBUF(,%eax,4), %edx
+1:	R movl %edx, GLR_EBUF
+	ret
+	GLSTUB_END glBindVertexArrayAPPLE
+
+	GLSTUB glVertexAttribPointer
+	R movl GLR_ABUF, %eax
+	incl %eax
+	cmpl $1, %eax			# none or unknown: the host has to know of it
+	jbe  _g32_glVertexAttribPointer_slow
+	GLPUT 6
+	ret
+	GLSTUB_END glVertexAttribPointer, glVertexAttribPointerARB
+
+	GLSTUB glDrawArrays
+	R movl GLR_CLIENT, %eax
+	testl %eax, %eax
+	jnz  _g32_glDrawArrays_slow
+	GLPUT 3
+	ret
+	GLSTUB_END glDrawArrays
+
+	.macro GLDRAWEL name, n
+	GLSTUB \name
+	R movl GLR_CLIENT, %eax
+	testl %eax, %eax
+	jnz  _g32_\name\()_slow
+	R movl GLR_EBUF, %eax
+	incl %eax
+	cmpl $1, %eax
+	jbe  _g32_\name\()_slow
+	GLPUT \n
+	ret
+	GLSTUB_END \name
+	.endm
+	GLDRAWEL glDrawElements, 4
+	GLDRAWEL glDrawRangeElements, 6
+
+	.pushsection __DATA,__glr_rel
+_glr_rel_end:
+	.popsection
+	.pushsection __DATA,__glr_cmd
+_glr_cmd_end:
+	.popsection
 
 	.code64
 	.p2align 12

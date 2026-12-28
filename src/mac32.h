@@ -46,7 +46,26 @@ typedef void (*rawfn)(uint32_t *args, struct hres *r);
 
 void cpu_init(void);
 void cpu_fast_init(g32 (*bind)(const char *name, g32 fast));	// wire up the fast paths of tramp.s
+g32 cpu_tramp_addr(const char *sym);			// where the low copy of tramp.s has it
+void cpu_slow_jump(const char *slow, g32 stub);		// point a SLOW jump of tramp.s at a host stub
 void cpu_thread_init(uint32_t stack_size);	// give this host thread a guest stack
+
+// What the host keeps per thread for the call path. %gs reads its TSD slot
+// directly: a __thread access is a function call, about 5 ns each time.
+#define RECENT_CALLS 32
+struct hthread {
+	uint32_t recent[RECENT_CALLS], calls;	// the last host calls, for crash reports
+	int gl_ctx;				// has had an OpenGL context current
+	g32 win;				// its guest stack's top 8 MB start here; 0: none
+};
+extern uint64_t hthread_off;
+struct hthread *hthread_new(void);
+static inline struct hthread *hthread(void)
+{
+	struct hthread *t;
+	__asm__("movq %%gs:(%1), %0" : "=r"(t) : "r"(hthread_off));
+	return __builtin_expect(t != NULL, 1) ? t : hthread_new();
+}
 uint64_t gcall(g32 fn, int nargs, ...);
 uint64_t cpu_tsd_get(void);				// host stack slot of t_call32; restore it after
 void cpu_tsd_set(uint64_t v);				// a longjmp out of guest code			// call cdecl guest code, 32-bit args

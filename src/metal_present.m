@@ -1989,6 +1989,7 @@ extern GLenum    m32_gl_blend_drgb;
 extern GLboolean m32_gl_cmask[4];
 extern int       m32_gl_batch_pending;
 extern void      m32_gl_flush_batch(void);
+extern void      m32_gl_ring_flush(void);
 
 int m32_metal_in_ui_pass(void) { return g_in_ui_pass; }
 
@@ -2440,6 +2441,7 @@ static void run_metal_frame(CGLContextObj cgl, NSView *targetView, int glW, int 
 
 void m32_metal_present_nsgl(void *ns_opengl_context)
 {
+	m32_gl_ring_flush();
 	if (m32_gl_batch_pending) m32_gl_flush_batch();
 	init_config_once();
 	NSOpenGLContext *ctx = (NSOpenGLContext *)ns_opengl_context;
@@ -2533,6 +2535,7 @@ void m32_metal_present_nsgl(void *ns_opengl_context)
 
 int m32_metal_present_cgl(void *cgl_context)
 {
+	m32_gl_ring_flush();
 	if (m32_gl_batch_pending) m32_gl_flush_batch();
 	CGLContextObj cgl = (CGLContextObj)cgl_context;
 	if (!m32_telltale_mode && !getenv("MAC32_FPS_LIMIT")) {
