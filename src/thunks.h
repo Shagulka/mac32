@@ -13,6 +13,7 @@ struct hfn {
 	const void *ctx;	// C: closure data for fn(h, args, r)
 	g32 addr;		// stub or data address once bound
 	uint32_t idx;
+	g32 fast;		// 32-bit code that answers the call itself (tramp.s), or 0
 	uint8_t gl;		// an OpenGL/GLU call: needs a current context
 	uint8_t batch_ok;	// GL call handled by the micro-draw batcher without auto-flush
 };

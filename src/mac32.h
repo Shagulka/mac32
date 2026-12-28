@@ -45,6 +45,7 @@ struct hres {			// result of a host call, filled by the thunk
 typedef void (*rawfn)(uint32_t *args, struct hres *r);
 
 void cpu_init(void);
+void cpu_fast_init(g32 (*bind)(const char *name, g32 fast));	// wire up the fast paths of tramp.s
 void cpu_thread_init(uint32_t stack_size);	// give this host thread a guest stack
 uint64_t gcall(g32 fn, int nargs, ...);
 uint64_t cpu_tsd_get(void);				// host stack slot of t_call32; restore it after

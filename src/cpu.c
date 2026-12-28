@@ -14,25 +14,45 @@
 
 extern char t_start[], t_end[], t_call32[], t_hostcall32[];
 extern char t_cs32[], t_tsd_off[], t_dispatch[];
-extern char g32_tolower[], g32_toupper[], g32_strlen[], g32_strcmp[];
-extern char g32_strncmp[], g32_strchr[], g32_strcpy[], g32_fpclassifyf[];
 
 static g32 tramp;			// low copy of t_start..t_end
 #define TADDR(sym) (tramp + (g32)((sym) - t_start))
 static uint64_t (*call32)(g32 eip, g32 esp, double *st0);
 
-g32 cpu_guest_fast(const char *name)
+// Host functions with a hybrid fast path in tramp.s. slow, where there is one,
+// is the jump taken when the 32-bit code leaves the call to the host.
+#define F0(f) extern char g32_##f[];
+#define F1(f) extern char g32_##f[], g32_##f##_slow[];
+F1(memmove) F1(memset) F1(bzero) F1(tolower) F1(toupper)
+F0(memcmp) F0(strlen) F0(strcmp) F0(strncmp) F0(strchr) F0(strcpy) F0(fpclassifyf)
+F0(sqrtf) F0(floorf) F0(ceilf) F0(fabsf) F0(sqrt) F0(floor) F0(ceil) F0(fabs)
+#undef F0
+#undef F1
+static const struct { const char *name; char *fast, *slow; } fast_fn[] = {
+	{ "_memcpy", g32_memmove, g32_memmove_slow }, { "_memmove", g32_memmove, g32_memmove_slow },
+	{ "_memset", g32_memset, g32_memset_slow }, { "_memcmp", g32_memcmp },
+	{ "_bzero", g32_bzero, g32_bzero_slow }, { "___bzero", g32_bzero, g32_bzero_slow },
+	{ "_tolower", g32_tolower, g32_tolower_slow }, { "___tolower", g32_tolower, g32_tolower_slow },
+	{ "_toupper", g32_toupper, g32_toupper_slow }, { "___toupper", g32_toupper, g32_toupper_slow },
+	{ "_strlen", g32_strlen }, { "_strcmp", g32_strcmp }, { "_strncmp", g32_strncmp },
+	{ "_strchr", g32_strchr }, { "_strcpy", g32_strcpy }, { "___fpclassifyf", g32_fpclassifyf },
+	{ "_sqrtf", g32_sqrtf }, { "_floorf", g32_floorf }, { "_ceilf", g32_ceilf }, { "_fabsf", g32_fabsf },
+	{ "_sqrt", g32_sqrt }, { "_floor", g32_floor }, { "_ceil", g32_ceil }, { "_fabs", g32_fabs },
+};
+
+// Asks bind(name, 0) for each function's host stub, points the slow jump at it,
+// and gives bind(name, fast) the 32-bit entry. Before any guest code runs: the
+// jumps are written into code.
+void cpu_fast_init(g32 (*bind)(const char *name, g32 fast))
 {
-	if (!tramp || !name) return 0;
-	if (!strcmp(name, "___tolower") || !strcmp(name, "_tolower")) return TADDR(g32_tolower);
-	if (!strcmp(name, "___toupper") || !strcmp(name, "_toupper")) return TADDR(g32_toupper);
-	if (!strcmp(name, "_strlen")) return TADDR(g32_strlen);
-	if (!strcmp(name, "_strcmp")) return TADDR(g32_strcmp);
-	if (!strcmp(name, "_strncmp")) return TADDR(g32_strncmp);
-	if (!strcmp(name, "_strchr")) return TADDR(g32_strchr);
-	if (!strcmp(name, "_strcpy")) return TADDR(g32_strcpy);
-	if (!strcmp(name, "___fpclassifyf")) return TADDR(g32_fpclassifyf);
-	return 0;
+	for (size_t i = 0; i < sizeof fast_fn / sizeof fast_fn[0]; i++) {
+		if (fast_fn[i].slow) {
+			g32 at = TADDR(fast_fn[i].slow), stub = bind(fast_fn[i].name, 0);
+			int32_t rel = (int32_t)(stub - (at + 5));
+			memcpy(G2H(at + 1), &rel, 4);
+		}
+		bind(fast_fn[i].name, TADDR(fast_fn[i].fast));
+	}
 }
 
 static g32 stubs;			// 10-byte "push idx; jmp hostcall" stubs

@@ -61,8 +61,21 @@ The CRC contains the byte `48` (`dec eax`), which would be a REX prefix in
 10. A host `pthread_exit` inside a 32-bit call wedges Rosetta at 100% CPU. A
     guest `pthread_exit` jumps back to `thread_main` with longjmp instead.
 
-A call from 32-bit code to the host and back costs 53 to 70 ns, depending on the
-build (`mac32 selftest` measures it).
+A call from 32-bit code to the host and back costs 53 to 70 ns on the M2 Pro,
+depending on the build, and about 125 ns on an M1 Pro with macOS 26.7.3
+(`mac32 selftest` measures it).
+
+So `tramp.s` answers the commonest libc calls in 32-bit code (`fast_fn` in
+`cpu.c` lists them), and jumps to the host stub for what it leaves alone: copies
+over 64 KB, fills over 128 KB, `tolower` above ASCII. With `-t` every call goes
+to the host, so the trace is complete. Measured on the M1 Pro:
+
+- SSE2 loops in 32-bit code are as fast as the host's libc or faster, since that
+  is x86_64 code under Rosetta too. `rep movs`, `repne scasb` and byte loops are
+  up to 10 times slower than the host on long buffers.
+- SSE4.1 (`roundss`) works in 32-bit mode.
+- An `flds` and `fstps` pair costs 36 ns, so a function that returns a float cannot
+  take less than that. x87 arithmetic comes on top; compute in SSE.
 
 How the switch is built: `tramp.s` is copied to a low page. `t_call32` goes from
 64 to 32 bits and nests; the saved host rsp is in a pthread TSD slot.

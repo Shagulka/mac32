@@ -75,6 +75,7 @@ void thunk_override(struct hfn *f)
 		old->sig = f->sig;
 		old->ctx = f->ctx;
 		old->batch_ok = f->batch_ok;
+		old->fast = 0;
 	} else {
 		hadd(f);
 	}
@@ -100,11 +101,6 @@ static g32 bind_entry(struct hfn *f)
 g32 host_lookup(const char *name)
 {
 	extern int trace_calls;
-	extern g32 cpu_guest_fast(const char *name);
-	if (!trace_calls) {
-		g32 fast = cpu_guest_fast(name);
-		if (fast) return fast;
-	}
 	os_unfair_lock_lock(&tlock);
 	struct hfn *f = hfind(name);
 	if (!f) {
@@ -118,8 +114,18 @@ g32 host_lookup(const char *name)
 	}
 	// failure stubs made for an earlier image do not count as provided
 	g32 a = f && f->kind != 'M' ? bind_entry(f) : 0;
+	if (a && f->fast && !trace_calls) a = f->fast;	// (-t shows every call, so none may skip the host)
 	os_unfair_lock_unlock(&tlock);
 	return a;
+}
+
+// cpu_fast_init: the host stub of a function, or its fast entry to remember
+static g32 bind_fast(const char *name, g32 fast)
+{
+	struct hfn *f = hfind(name);
+	if (!f) die("no host function %s behind the fast path", name);
+	if (fast) f->fast = fast;
+	return bind_entry(f);
 }
 
 static void call_missing(uint32_t *args, struct hres *r);
@@ -395,4 +401,5 @@ void thunks_init(void)
 	thunks_carbon_init();
 	thunks_qd_init();
 	thunks_qt_init();
+	cpu_fast_init(bind_fast);
 }
