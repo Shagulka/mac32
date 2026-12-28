@@ -1906,12 +1906,15 @@ private:
 	__filebuf_type _M_filebuf;
 };
 
+// GCC's ofstream has 4 bytes before its filebuf (at offset 8, with basic_ios
+// at 524), the same place as ifstream's: Deus Ex: Human Revolution inlines
+// the destructor with those offsets and closes the filebuf at offset 8.
 template<class C, class T> class basic_ofstream : public basic_ostream<C, T> {
 public:
 	typedef basic_filebuf<C, T> __filebuf_type;
-	basic_ofstream() : basic_ostream<C, T>(), _M_filebuf() { this->init(&_M_filebuf); }
+	basic_ofstream() : basic_ostream<C, T>(), _M_gcc_pad(0), _M_filebuf() { this->init(&_M_filebuf); }
 	explicit basic_ofstream(const char *name, ios_base::openmode mode = (ios_base::openmode)(ios_base::out | ios_base::trunc))
-		: basic_ostream<C, T>(), _M_filebuf()
+		: basic_ostream<C, T>(), _M_gcc_pad(0), _M_filebuf()
 	{
 		this->init(&_M_filebuf);
 		open(name, mode);
@@ -1927,6 +1930,7 @@ public:
 	}
 	void close() { if (!_M_filebuf.close()) this->setstate((ios_base::iostate)ios_base::failbit); }
 private:
+	int _M_gcc_pad;
 	__filebuf_type _M_filebuf;
 };
 
