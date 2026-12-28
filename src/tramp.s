@@ -167,6 +167,37 @@ hostret32_pop4:
 \name:
 	.endm
 
+# Data the fast paths use sits at addresses not known here. An instruction that
+# uses such data goes through one of the macros below, which list its address field
+# (always the last four bytes: write "(,%eax)", as "(%eax)" may get a one-byte one)
+# for cpu_reloc to add the base to.
+	.pushsection __DATA,__t_rel
+	.globl _t_rel, _t_rel_end
+	.p2align 2
+_t_rel:
+	.popsection
+	.macro REL base, insn:vararg
+	\insn
+77:	.pushsection __DATA,__t_rel
+	.long 77b - 4 - _t_start, \base
+	.popsection
+	.endm
+	.macro R insn:vararg			# the OpenGL ring's control block (GLR_*)
+	REL 0, \insn
+	.endm
+	.macro K insn:vararg			# constants (K_*), at _t_const
+	REL 1, \insn
+	.endm
+
+# Which thread is this? 32-bit code has no thread register under Rosetta, but esp
+# tells: a table has the guest's pthread_t for every 4 KB page of the stacks mac32
+# made, and 0 for the rest of the address space (a program's own coroutine stacks).
+	.macro SELF reg
+	movl %esp, \reg
+	shrl $12, \reg
+	REL 2, movl 0(,\reg,4), \reg
+	.endm
+
 # Largest sizes done here, from measurements on an M1 Pro: up to these the 32-bit
 # loop is no slower than the host at any alignment; above, a misaligned
 # destination loses up to 12%. The other functions win at every size (memcmp:
@@ -828,6 +859,418 @@ FAST _g32_fabs
 	fldl 4(%esp)
 	ret
 
+# ---- float trigonometry --------------------------------------------------------
+# Computed in double precision and rounded once: at most 1 ulp from macOS's libm for
+# every float (checked them all; atan2f, a sample of pairs). Everything is a packed operation, although only the low half
+# matters: under Rosetta a scalar one costs an extra instruction to keep the upper
+# half. The polynomials are minimax fits (relative error below 2^-31).
+#
+# r = x - n*pi/2, |r| <= pi/4, in xmm0 and n in eax. pi/2 is split so that n*HI is
+# exact. Larger |x|, infinities and NaNs go to the host.
+	.set TRIG_MAX, 0x4b000000		# 2^23
+	.set K_SIN, 0			# a row of 64 bytes for each quadrant
+	.set K_SC, 256			# the same coefficients in pairs, [sin, cos]
+	.set K_ASIN, 320
+	.set K_ATAN, 416
+	.set K_2OPI, 512			# 2/pi
+	.set K_ROUND, 528			# 1.5 * 2^52
+	.set K_PIO2_HI, 544			# pi/2, the first 30 bits
+	.set K_PIO2_LO, 560			# and the rest
+	.set K_ONE, 576
+	.set K_ONES, 592
+	.set K_HALF, 608
+	.set K_ABS, 624
+	.set K_SIGN, 640
+	.set K_PI, 656
+	.set K_PIO2, 672
+	.set K_PIO4, 688
+	.set K_TANPI8, 704			# tan(pi/8)
+	.set K_OCT, 720			# x < 0, then |y| > |x|: sign and offset
+	.set K_SCSIGN, 784			# signs of [sin r, cos r] for each quadrant, floats
+	.macro REDUCE slow
+	movl 4(%esp), %eax
+	movss 4(%esp), %xmm0
+	andl $0x7fffffff, %eax
+	cmpl $TRIG_MAX, %eax
+	ja   \slow
+	cvtps2pd %xmm0, %xmm0
+	K movapd K_2OPI, %xmm1
+	mulpd %xmm0, %xmm1
+	K addpd K_ROUND, %xmm1			# n is now in the low bits
+	movd %xmm1, %eax
+	K subpd K_ROUND, %xmm1
+	movapd %xmm1, %xmm2
+	K mulpd K_PIO2_HI, %xmm1
+	K mulpd K_PIO2_LO, %xmm2
+	subpd %xmm1, %xmm0
+	subpd %xmm2, %xmm0
+	.endm
+
+# sin(r + (eax + add)*pi/2) to st(0). K_SIN has a row for each quadrant: the coefficients of
+# sin or cos, and a mask and a sign that make the leading factor r, 1, -r or -1.
+	.macro SINQ add
+	.if \add
+	addl $\add, %eax
+	.endif
+	andl $3, %eax
+	shll $6, %eax
+	movapd %xmm0, %xmm1
+	mulpd %xmm1, %xmm1			# z = r*r
+	K movsd K_SIN+24(,%eax), %xmm2
+	mulpd %xmm1, %xmm2
+	K movsd K_SIN+16(,%eax), %xmm3
+	addpd %xmm3, %xmm2
+	mulpd %xmm1, %xmm2
+	K movsd K_SIN+8(,%eax), %xmm3
+	addpd %xmm3, %xmm2
+	mulpd %xmm1, %xmm2
+	K movsd K_SIN+0(,%eax), %xmm3
+	addpd %xmm3, %xmm2
+	mulpd %xmm1, %xmm2
+	K addpd K_ONE, %xmm2
+	K andpd K_SIN+32(,%eax), %xmm0
+	K xorpd K_SIN+48(,%eax), %xmm0
+	mulpd %xmm2, %xmm0
+	cvtpd2ps %xmm0, %xmm0
+	movss %xmm0, 4(%esp)
+	flds 4(%esp)
+	ret
+	.endm
+
+FAST _g32_sinf
+	REDUCE _g32_sinf_slow
+	SINQ 0
+SLOW _g32_sinf_slow
+FAST _g32_cosf
+	REDUCE _g32_cosf_slow
+	SINQ 1					# cos x = sin(x + pi/2)
+SLOW _g32_cosf_slow
+
+# xmm2 = [sin r, cos r], from r in xmm0
+	.macro SINCOS
+	unpcklpd %xmm0, %xmm0
+	movapd %xmm0, %xmm1
+	mulpd %xmm1, %xmm1
+	K movapd K_SC+48, %xmm2
+	mulpd %xmm1, %xmm2
+	K addpd K_SC+32, %xmm2
+	mulpd %xmm1, %xmm2
+	K addpd K_SC+16, %xmm2
+	mulpd %xmm1, %xmm2
+	K addpd K_SC+0, %xmm2
+	mulpd %xmm1, %xmm2
+	K addpd K_ONES, %xmm2
+	K movhpd K_ONES, %xmm0			# [r, 1]
+	mulpd %xmm0, %xmm2
+	.endm
+
+# void __sincosf(float x, float *s, float *c)
+FAST _g32___sincosf
+	REDUCE _g32___sincosf_slow
+	movl %eax, %edx
+	SINCOS
+	andl $3, %edx
+	cvtpd2ps %xmm2, %xmm2
+	K movq K_SCSIGN(,%edx,8), %xmm1
+	xorps %xmm1, %xmm2
+	movl 8(%esp), %eax			# where sin r and cos r go
+	movl 12(%esp), %ecx
+	testb $1, %dl
+	jz   1f
+	xchgl %eax, %ecx
+1:	pshufd $0x55, %xmm2, %xmm1
+	movss %xmm2, (%eax)
+	movss %xmm1, (%ecx)
+	ret
+SLOW _g32___sincosf_slow
+
+FAST _g32_tanf
+	REDUCE _g32_tanf_slow
+	movl %eax, %edx
+	SINCOS
+	movapd %xmm2, %xmm1
+	unpckhpd %xmm1, %xmm1			# cos r
+	testb $1, %dl
+	jnz  1f
+	divpd %xmm1, %xmm2
+	cvtpd2ps %xmm2, %xmm2
+	movss %xmm2, 4(%esp)
+	flds 4(%esp)
+	ret
+1:	K xorpd K_SIGN, %xmm1			# tan(r + pi/2) = -cos r / sin r
+	unpcklpd %xmm2, %xmm2
+	divpd %xmm2, %xmm1
+	cvtpd2ps %xmm1, %xmm1
+	movss %xmm1, 4(%esp)
+	flds 4(%esp)
+	ret
+SLOW _g32_tanf_slow
+
+# xmm2 = 1 + z*P(z) = asin(sqrt z)/sqrt z, from z in xmm1 (0 to 1/4)
+	.macro ASINPOLY
+	K movapd K_ASIN+80, %xmm2
+	mulpd %xmm1, %xmm2
+	K addpd K_ASIN+64, %xmm2
+	mulpd %xmm1, %xmm2
+	K addpd K_ASIN+48, %xmm2
+	mulpd %xmm1, %xmm2
+	K addpd K_ASIN+32, %xmm2
+	mulpd %xmm1, %xmm2
+	K addpd K_ASIN+16, %xmm2
+	mulpd %xmm1, %xmm2
+	K addpd K_ASIN+0, %xmm2
+	mulpd %xmm1, %xmm2
+	K addpd K_ONE, %xmm2
+	.endm
+# xmm0 = 2 asin(sqrt((1-|x|)/2)) = acos |x|, from x in xmm0
+	.macro ACOSBIG
+	K andpd K_ABS, %xmm0
+	K movapd K_ONE, %xmm1
+	subpd %xmm0, %xmm1
+	K mulpd K_HALF, %xmm1
+	sqrtpd %xmm1, %xmm0
+	ASINPOLY
+	mulpd %xmm2, %xmm0
+	addpd %xmm0, %xmm0
+	.endm
+
+FAST _g32_acosf
+	movl 4(%esp), %eax
+	movss 4(%esp), %xmm0
+	movl %eax, %edx
+	andl $0x7fffffff, %eax
+	cvtps2pd %xmm0, %xmm0
+	cmpl $0x3f000000, %eax			# 1/2
+	ja   1f
+	movapd %xmm0, %xmm1
+	mulpd %xmm1, %xmm1
+	ASINPOLY
+	mulpd %xmm2, %xmm0
+	K movapd K_PIO2, %xmm1
+	subpd %xmm0, %xmm1
+	cvtpd2ps %xmm1, %xmm0
+	movss %xmm0, 4(%esp)
+	flds 4(%esp)
+	ret
+1:	cmpl $0x3f800000, %eax			# outside [-1, 1], or a NaN
+	ja   _g32_acosf_slow
+	ACOSBIG
+	testl %edx, %edx
+	jns  2f
+	K movapd K_PI, %xmm1
+	subpd %xmm0, %xmm1
+	movapd %xmm1, %xmm0
+2:	cvtpd2ps %xmm0, %xmm0
+	movss %xmm0, 4(%esp)
+	flds 4(%esp)
+	ret
+SLOW _g32_acosf_slow
+
+FAST _g32_asinf
+	movl 4(%esp), %eax
+	movss 4(%esp), %xmm0
+	movl %eax, %edx
+	andl $0x7fffffff, %eax
+	cvtps2pd %xmm0, %xmm0
+	cmpl $0x3f000000, %eax
+	ja   1f
+	movapd %xmm0, %xmm1
+	mulpd %xmm1, %xmm1
+	ASINPOLY
+	mulpd %xmm2, %xmm0
+	cvtpd2ps %xmm0, %xmm0
+	movss %xmm0, 4(%esp)
+	flds 4(%esp)
+	ret
+1:	cmpl $0x3f800000, %eax
+	ja   _g32_asinf_slow
+	ACOSBIG
+	K movapd K_PIO2, %xmm1
+	subpd %xmm0, %xmm1
+	cvtpd2ps %xmm1, %xmm0
+	movss %xmm0, 4(%esp)
+	andl $0x80000000, %edx
+	orl  %edx, 4(%esp)
+	flds 4(%esp)
+	ret
+SLOW _g32_asinf_slow
+
+# float atan2f(float y, float x). With a and b the smaller and the larger of |x| and
+# |y|: atan(a/b), or pi/4 + atan((a-b)/(a+b)) above tan(pi/8), then the octant.
+# Zeros, infinities and NaNs go to the host.
+FAST _g32_atan2f
+	movl 4(%esp), %eax
+	movl 8(%esp), %ecx
+	andl $0x7fffffff, %eax
+	andl $0x7fffffff, %ecx
+	leal -1(%eax), %edx
+	cmpl $0x7f7fffff, %edx
+	jae  _g32_atan2f_slow
+	leal -1(%ecx), %edx
+	cmpl $0x7f7fffff, %edx
+	jae  _g32_atan2f_slow
+	xorl %edx, %edx
+	cmpl %ecx, %eax
+	jbe  1f
+	xchgl %eax, %ecx
+	movl $16, %edx				# |y| > |x|
+1:	movd %eax, %xmm0
+	movd %ecx, %xmm1
+	cvtps2pd %xmm0, %xmm0			# a
+	cvtps2pd %xmm1, %xmm1			# b
+	K movapd K_TANPI8, %xmm2
+	mulpd %xmm1, %xmm2
+	xorps %xmm4, %xmm4
+	ucomisd %xmm2, %xmm0
+	jbe  2f
+	movapd %xmm0, %xmm3
+	subpd %xmm1, %xmm0
+	addpd %xmm3, %xmm1
+	K movapd K_PIO4, %xmm4
+2:	unpcklpd %xmm0, %xmm0
+	unpcklpd %xmm1, %xmm1
+	divpd %xmm1, %xmm0
+	movapd %xmm0, %xmm1
+	mulpd %xmm1, %xmm1
+	K movapd K_ATAN+80, %xmm2
+	mulpd %xmm1, %xmm2
+	K addpd K_ATAN+64, %xmm2
+	mulpd %xmm1, %xmm2
+	K addpd K_ATAN+48, %xmm2
+	mulpd %xmm1, %xmm2
+	K addpd K_ATAN+32, %xmm2
+	mulpd %xmm1, %xmm2
+	K addpd K_ATAN+16, %xmm2
+	mulpd %xmm1, %xmm2
+	K addpd K_ATAN+0, %xmm2
+	mulpd %xmm1, %xmm2
+	K addpd K_ONE, %xmm2
+	mulpd %xmm2, %xmm0
+	addpd %xmm4, %xmm0
+	movl 8(%esp), %eax
+	shrl $31, %eax
+	shll $5, %eax
+	orl  %edx, %eax				# K_OCT row: [sign, offset]
+	K movsd K_OCT+0(,%eax), %xmm1
+	xorpd %xmm1, %xmm0
+	K movsd K_OCT+8(,%eax), %xmm1
+	addpd %xmm1, %xmm0
+	movl 4(%esp), %eax
+	andl $0x80000000, %eax
+	cvtpd2ps %xmm0, %xmm0
+	movss %xmm0, 4(%esp)
+	orl  %eax, 4(%esp)
+	flds 4(%esp)
+	ret
+SLOW _g32_atan2f_slow
+
+# ---- pthread mutexes -----------------------------------------------------------
+# pthread.c describes the lock word. Done here: taking a free lock, taking a
+# recursive one again, and giving back a lock that nobody waits for. The host does the
+# rest: waiting, waking, error checking, first use.
+	.set MTX_NORMAL, 0x32aaaba7
+	.set MTX_RECURSIVE, 0x32aaaba2
+	.set MTX_STATE, 4			# 0 free, else the holder, + 1 if threads wait
+	.set MTX_COUNT, 8			# how often a recursive one was taken again
+	.set MTX_HELD, 2			# the holder of a normal mutex: just "someone"
+	.set COND_SIG, 0x4d334358
+	.set COND_WAITERS, 4
+
+	.macro MTXLOCK busy, slow
+	movl 4(%esp), %ecx
+	cmpl $MTX_RECURSIVE, (%ecx)
+	jne  2f
+	SELF %edx
+	testl %edx, %edx
+	jz   \slow
+	movl MTX_STATE(%ecx), %eax
+	xorl %edx, %eax
+	cmpl $1, %eax
+	jbe  3f					# this thread has it already
+1:	xorl %eax, %eax
+	lock cmpxchgl %edx, MTX_STATE(%ecx)
+	jne  \busy
+	ret
+2:	cmpl $MTX_NORMAL, (%ecx)
+	movl $MTX_HELD, %edx
+	je   1b
+	jmp  \slow
+3:	incl MTX_COUNT(%ecx)
+	xorl %eax, %eax
+	ret
+	.endm
+
+FAST _g32_pthread_mutex_lock
+	MTXLOCK _g32_pthread_mutex_lock_slow, _g32_pthread_mutex_lock_slow
+SLOW _g32_pthread_mutex_lock_slow
+
+FAST _g32_pthread_mutex_trylock
+	MTXLOCK 9f, _g32_pthread_mutex_trylock_slow
+9:	movl $16, %eax				# EBUSY
+	ret
+SLOW _g32_pthread_mutex_trylock_slow
+
+# OpenGL calls this thread left in the ring must run before another thread can take
+# the lock, so then the host does it.
+FAST _g32_pthread_mutex_unlock
+	movl %esp, %eax
+	movl 4(%esp), %ecx
+	R subl GLR_WIN, %eax
+	cmpl $GLR_WINDOW, %eax
+	jb   4f
+1:	cmpl $MTX_RECURSIVE, (%ecx)
+	jne  2f
+	SELF %eax
+	testl %eax, %eax
+	jz   _g32_pthread_mutex_unlock_slow
+	cmpl %eax, MTX_STATE(%ecx)
+	jne  _g32_pthread_mutex_unlock_slow
+	movl MTX_COUNT(%ecx), %edx
+	subl $1, %edx
+	jae  3f
+	xorl %edx, %edx
+	lock cmpxchgl %edx, MTX_STATE(%ecx)
+	jne  _g32_pthread_mutex_unlock_slow	# someone began to wait
+	xorl %eax, %eax
+	ret
+2:	cmpl $MTX_NORMAL, (%ecx)
+	jne  _g32_pthread_mutex_unlock_slow
+	movl $MTX_HELD, %eax
+	xorl %edx, %edx
+	lock cmpxchgl %edx, MTX_STATE(%ecx)
+	jne  _g32_pthread_mutex_unlock_slow
+	xorl %eax, %eax
+	ret
+3:	movl %edx, MTX_COUNT(%ecx)
+	xorl %eax, %eax
+	ret
+4:	R movl GLR_WR, %eax
+	R cmpl GLR_BASE, %eax
+	je   1b
+SLOW _g32_pthread_mutex_unlock_slow
+
+# nobody waits: nothing to do
+	.macro CONDWAKE name
+FAST _g32_\name
+	movl 4(%esp), %ecx
+	cmpl $COND_SIG, (%ecx)
+	jne  _g32_\name\()_slow
+	movl COND_WAITERS(%ecx), %eax
+	testl %eax, %eax
+	jnz  _g32_\name\()_slow
+	ret
+SLOW _g32_\name\()_slow
+	.endm
+	CONDWAKE pthread_cond_signal
+	CONDWAKE pthread_cond_broadcast
+
+FAST _g32_pthread_self
+	SELF %eax
+	testl %eax, %eax
+	jz   _g32_pthread_self_slow
+	ret
+SLOW _g32_pthread_self_slow
+
 # ---- OpenGL command ring -------------------------------------------------------
 # The commonest void OpenGL calls are written to a buffer here and run in one go
 # by gl_ring.c at the thread's next host call. What cannot wait takes the SLOW
@@ -835,9 +1278,7 @@ FAST _g32_fabs
 # order never changes. gl_ring.c explains when the ring may be used.
 #
 # A command: [opcode | size in dwords << 16][the call's arguments][array data].
-# struct glr in gl_ring.c is the control block. Its address is not known here: an
-# instruction that uses it goes through R, which lists the address field (always
-# the last four bytes) for glr_init to add the base to.
+# struct glr in gl_ring.c is the control block; instructions reach it through R.
 	.set GLR_WR, 0			# where the next command goes
 	.set GLR_END, 4			# the last place a command of any size fits
 	.set GLR_WIN, 8			# lowest esp of the 8 MB in which the owner runs
@@ -845,28 +1286,17 @@ FAST _g32_fabs
 	.set GLR_ABUF, 16		# bound buffers: a name, 0 unknown, -1 none
 	.set GLR_EBUF, 20
 	.set GLR_VAO, 24		# bound vertex array object, or -1 unknown
+	.set GLR_BASE, 28		# GLR_WR when nothing is waiting
 	.set GLR_VAO_EBUF, 64		# GLR_EBUF of each vertex array object
 	.set GLR_NVAO, 4096
 	.set GLR_WINDOW, 8 << 20
 	.set GLR_MAX_COUNT, 64		# largest array count; glr.end leaves room for it
 
-	.pushsection __DATA,__glr_rel
-	.globl _glr_rel, _glr_rel_end
-	.p2align 2
-_glr_rel:
-	.popsection
 	.pushsection __DATA,__glr_cmd
 	.globl _glr_cmd, _glr_cmd_end
 	.p2align 3
 _glr_cmd:
 	.popsection
-
-	.macro R insn:vararg
-	\insn
-77:	.pushsection __DATA,__glr_rel
-	.long 77b - 4 - _t_start
-	.popsection
-	.endm
 
 # the table gl_ring.c reads: {name, stub, slow jump, opcode}
 	.set glr_op, 0
@@ -1111,8 +1541,8 @@ glr_copy:
 	GLDRAWEL glDrawElements, 4
 	GLDRAWEL glDrawRangeElements, 6
 
-	.pushsection __DATA,__glr_rel
-_glr_rel_end:
+	.pushsection __DATA,__t_rel
+_t_rel_end:
 	.popsection
 	.pushsection __DATA,__glr_cmd
 _glr_cmd_end:
@@ -1124,4 +1554,58 @@ _t_dispatch:	.quad 0
 _t_tsd_off:	.quad 0
 _t_cs32:	.word 0
 _t_ds32:	.word 0x23
+	.p2align 6
+	.globl _t_const
+_t_const:				# K_SIN and the rest, in the order of their .set lines
+	.quad 0xbfc5555554c6ffac, 0x3f8111108690af89
+	.quad 0xbf2a00f7e144acce, 0x3ec6cd1b085982e1
+	.quad 0xffffffffffffffff, 0
+	.quad 0, 0
+	.quad 0xbfdffffffcb7818b, 0x3fa55553c74be199
+	.quad 0xbf56c07efe1bf8db, 0x3ef9916436cd7bc6
+	.quad 0, 0
+	.quad 0x3ff0000000000000, 0
+	.quad 0xbfc5555554c6ffac, 0x3f8111108690af89
+	.quad 0xbf2a00f7e144acce, 0x3ec6cd1b085982e1
+	.quad 0xffffffffffffffff, 0
+	.quad 0x8000000000000000, 0
+	.quad 0xbfdffffffcb7818b, 0x3fa55553c74be199
+	.quad 0xbf56c07efe1bf8db, 0x3ef9916436cd7bc6
+	.quad 0, 0
+	.quad 0xbff0000000000000, 0
+	.quad 0xbfc5555554c6ffac, 0xbfdffffffcb7818b
+	.quad 0x3f8111108690af89, 0x3fa55553c74be199
+	.quad 0xbf2a00f7e144acce, 0xbf56c07efe1bf8db
+	.quad 0x3ec6cd1b085982e1, 0x3ef9916436cd7bc6
+	.quad 0x3fc55554c5fb7045, 0x3fc55554c5fb7045
+	.quad 0x3fb33387c98e68e2, 0x3fb33387c98e68e2
+	.quad 0x3fa6caed2df05cdf, 0x3fa6caed2df05cdf
+	.quad 0x3fa049199e7e32ab, 0x3fa049199e7e32ab
+	.quad 0x3f8d92017d69e301, 0x3f8d92017d69e301
+	.quad 0x3fa3355985f9652b, 0x3fa3355985f9652b
+	.quad 0xbfd555554c5f11fd, 0xbfd555554c5f11fd
+	.quad 0x3fc99991892126b8, 0x3fc99991892126b8
+	.quad 0xbfc247ed895e74c9, 0xbfc247ed895e74c9
+	.quad 0x3fbc463cea637dba, 0x3fbc463cea637dba
+	.quad 0xbfb5b2f13a119b21, 0xbfb5b2f13a119b21
+	.quad 0x3fa849d5f650e1c4, 0x3fa849d5f650e1c4
+	.quad 0x3fe45f306dc9c883, 0x3fe45f306dc9c883
+	.quad 0x4338000000000000, 0x4338000000000000
+	.quad 0x3ff921fb54000000, 0x3ff921fb54000000
+	.quad 0x3e110b4611a62633, 0x3e110b4611a62633
+	.quad 0x3ff0000000000000, 0
+	.quad 0x3ff0000000000000, 0x3ff0000000000000
+	.quad 0x3fe0000000000000, 0x3fe0000000000000
+	.quad 0x7fffffffffffffff, 0x7fffffffffffffff
+	.quad 0x8000000000000000, 0x8000000000000000
+	.quad 0x400921fb54442d18, 0x400921fb54442d18
+	.quad 0x3ff921fb54442d18, 0x3ff921fb54442d18
+	.quad 0x3fe921fb54442d18, 0x3fe921fb54442d18
+	.quad 0x3fda827999fcef34, 0x3fda827999fcef34
+	.quad 0, 0
+	.quad 0x8000000000000000, 0x3ff921fb54442d18
+	.quad 0x8000000000000000, 0x400921fb54442d18
+	.quad 0, 0x3ff921fb54442d18
+	.quad 0, 0x0000000080000000
+	.quad 0x8000000080000000, 0x8000000000000000
 _t_end:

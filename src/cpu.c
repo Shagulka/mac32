@@ -13,7 +13,7 @@
 #include <architecture/i386/table.h>
 
 extern char t_start[], t_end[], t_call32[], t_hostcall32[];
-extern char t_cs32[], t_tsd_off[], t_dispatch[];
+extern char t_cs32[], t_tsd_off[], t_dispatch[], t_const[];
 
 static g32 tramp;			// low copy of t_start..t_end
 #define TADDR(sym) (tramp + (g32)((sym) - t_start))
@@ -26,9 +26,12 @@ static uint64_t (*call32)(g32 eip, g32 esp, double *st0);
 F1(memmove) F1(memset) F1(bzero) F1(tolower) F1(toupper)
 F0(memcmp) F0(strlen) F0(strcmp) F0(strncmp) F0(strchr) F0(strcpy) F0(fpclassifyf)
 F0(sqrtf) F0(floorf) F0(ceilf) F0(fabsf) F0(sqrt) F0(floor) F0(ceil) F0(fabs)
+F1(sinf) F1(cosf) F1(__sincosf) F1(tanf) F1(asinf) F1(acosf) F1(atan2f)
+F1(pthread_mutex_lock) F1(pthread_mutex_trylock) F1(pthread_mutex_unlock)
+F1(pthread_cond_signal) F1(pthread_cond_broadcast) F1(pthread_self)
 #undef F0
 #undef F1
-static const struct { const char *name; char *fast, *slow; } fast_fn[] = {
+static const struct fast { const char *name; char *fast, *slow; } fast_fn[] = {
 	{ "_memcpy", g32_memmove, g32_memmove_slow }, { "_memmove", g32_memmove, g32_memmove_slow },
 	{ "_memset", g32_memset, g32_memset_slow }, { "_memcmp", g32_memcmp },
 	{ "_bzero", g32_bzero, g32_bzero_slow }, { "___bzero", g32_bzero, g32_bzero_slow },
@@ -38,6 +41,16 @@ static const struct { const char *name; char *fast, *slow; } fast_fn[] = {
 	{ "_strchr", g32_strchr }, { "_strcpy", g32_strcpy }, { "___fpclassifyf", g32_fpclassifyf },
 	{ "_sqrtf", g32_sqrtf }, { "_floorf", g32_floorf }, { "_ceilf", g32_ceilf }, { "_fabsf", g32_fabsf },
 	{ "_sqrt", g32_sqrt }, { "_floor", g32_floor }, { "_ceil", g32_ceil }, { "_fabs", g32_fabs },
+	{ "_sinf", g32_sinf, g32_sinf_slow }, { "_cosf", g32_cosf, g32_cosf_slow },
+	{ "___sincosf", g32___sincosf, g32___sincosf_slow }, { "_tanf", g32_tanf, g32_tanf_slow },
+	{ "_asinf", g32_asinf, g32_asinf_slow }, { "_acosf", g32_acosf, g32_acosf_slow },
+	{ "_atan2f", g32_atan2f, g32_atan2f_slow }, { "_pthread_self", g32_pthread_self, g32_pthread_self_slow },
+}, fast_mutex_fn[] = {	// (only for the mutexes of pthread.c, not with MAC32_FAST_MUTEX=0)
+	{ "_pthread_mutex_lock", g32_pthread_mutex_lock, g32_pthread_mutex_lock_slow },
+	{ "_pthread_mutex_trylock", g32_pthread_mutex_trylock, g32_pthread_mutex_trylock_slow },
+	{ "_pthread_mutex_unlock", g32_pthread_mutex_unlock, g32_pthread_mutex_unlock_slow },
+	{ "_pthread_cond_signal", g32_pthread_cond_signal, g32_pthread_cond_signal_slow },
+	{ "_pthread_cond_broadcast", g32_pthread_cond_broadcast, g32_pthread_cond_broadcast_slow },
 };
 
 g32 cpu_tramp_addr(const char *sym) { return TADDR(sym); }
@@ -48,15 +61,34 @@ void cpu_slow_jump(const char *slow, g32 stub)
 	memcpy(G2H(at + 1), &rel, 4);
 }
 
+// Tell the instructions of tramp.s that use data of this kind (REL there) where it is.
+void cpu_reloc(int kind, g32 base)
+{
+	extern const struct { uint32_t at, kind; } t_rel[], t_rel_end[];
+	for (typeof(&t_rel[0]) r = t_rel; r < t_rel_end; r++) {
+		if (r->kind != (uint32_t)kind) continue;
+		g32 at = TADDR(t_start + r->at), v;
+		memcpy(&v, G2H(at), 4);
+		if (v >= 0x10000) die("tramp.s: bad address field at %#x", r->at);
+		v += base;
+		memcpy(G2H(at), &v, 4);
+	}
+}
+
 // Asks bind(name, 0) for each function's host stub, points the slow jump at it,
 // and gives bind(name, fast) the 32-bit entry. Before any guest code runs: the
 // jumps are written into code.
+static void wire(const struct fast *f, size_t n, g32 (*bind)(const char *name, g32 fast))
+{
+	for (; n--; f++) {
+		if (f->slow) cpu_slow_jump(f->slow, bind(f->name, 0));
+		bind(f->name, TADDR(f->fast));
+	}
+}
 void cpu_fast_init(g32 (*bind)(const char *name, g32 fast))
 {
-	for (size_t i = 0; i < sizeof fast_fn / sizeof fast_fn[0]; i++) {
-		if (fast_fn[i].slow) cpu_slow_jump(fast_fn[i].slow, bind(fast_fn[i].name, 0));
-		bind(fast_fn[i].name, TADDR(fast_fn[i].fast));
-	}
+	wire(fast_fn, sizeof fast_fn / sizeof fast_fn[0], bind);
+	if (fast_mutex) wire(fast_mutex_fn, sizeof fast_mutex_fn / sizeof fast_mutex_fn[0], bind);
 }
 
 static g32 stubs;			// 10-byte "push idx; jmp hostcall" stubs
@@ -65,6 +97,13 @@ static g32 stubs;			// 10-byte "push idx; jmp hostcall" stubs
 
 static pthread_key_t tsd_key;		// slot read by the trampoline via %gs
 static __thread g32 guest_stack_top;
+
+// For each 4 KB page of the guest stacks, the pthread_t of its thread (SELF in tramp.s)
+static uint32_t *stack_self;
+static void set_stack_self(g32 base, uint32_t size, g32 self)
+{
+	for (uint32_t i = 0; i < size >> 12; i++) stack_self[(base >> 12) + i] = self;
+}
 
 static pthread_key_t hthread_key;
 uint64_t hthread_off;
@@ -85,6 +124,7 @@ static void hthread_free(void *t)
 static pthread_key_t stack_key;
 static void free_stack(void *base)
 {
+	set_stack_self((g32)(uintptr_t)base, low_block_len((g32)(uintptr_t)base), 0);
 	low_free((g32)(uintptr_t)base);
 	guest_stack_top = 0;	// a guest key destructor that runs later gets a new one
 	struct hthread *t = pthread_getspecific(hthread_key);
@@ -190,6 +230,9 @@ void cpu_init(void)
 		     PROT_READ | PROT_WRITE | PROT_EXEC))
 		die("mprotect trampoline");
 	call32 = (void *)G2H(TADDR(t_call32));
+	stack_self = G2H(low_pages((1 << 20) * sizeof *stack_self, PROT_READ | PROT_WRITE));
+	cpu_reloc(REL_CONST, TADDR(t_const));
+	cpu_reloc(REL_SELF, H2G(stack_self));
 
 	stubs = low_pages(MAX_STUBS * STUB_SIZE, PROT_READ | PROT_WRITE | PROT_EXEC);
 	LOG("cs32 %#x, trampoline %#x, stubs %#x\n", (sel << 3) | 7, tramp, stubs);
@@ -235,6 +278,7 @@ void cpu_thread_init(uint32_t stack_size)
 	alt_stack();
 	g32 base = low_pages(stack_size, PROT_READ | PROT_WRITE);
 	guest_stack_top = base + stack_size - 64;
+	set_stack_self(base, stack_size, guest_self());
 	pthread_setspecific(stack_key, (void *)(uintptr_t)base);
 	hthread()->win = stack_size >= 8 << 20 ? base + stack_size - (8 << 20) : 0;
 }

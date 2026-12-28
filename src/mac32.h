@@ -47,6 +47,8 @@ typedef void (*rawfn)(uint32_t *args, struct hres *r);
 void cpu_init(void);
 void cpu_fast_init(g32 (*bind)(const char *name, g32 fast));	// wire up the fast paths of tramp.s
 g32 cpu_tramp_addr(const char *sym);			// where the low copy of tramp.s has it
+enum { REL_GLR, REL_CONST, REL_SELF };
+void cpu_reloc(int kind, g32 base);			// give tramp.s the address of its data
 void cpu_slow_jump(const char *slow, g32 stub);		// point a SLOW jump of tramp.s at a host stub
 void cpu_thread_init(uint32_t stack_size);	// give this host thread a guest stack
 
@@ -57,6 +59,7 @@ struct hthread {
 	uint32_t recent[RECENT_CALLS], calls;	// the last host calls, for crash reports
 	int gl_ctx;				// has had an OpenGL context current
 	g32 win;				// its guest stack's top 8 MB start here; 0: none
+	g32 self;				// the guest's pthread_t for it, once needed
 };
 extern uint64_t hthread_off;
 struct hthread *hthread_new(void);
@@ -71,6 +74,10 @@ uint64_t cpu_tsd_get(void);				// host stack slot of t_call32; restore it after
 void cpu_tsd_set(uint64_t v);				// a longjmp out of guest code			// call cdecl guest code, 32-bit args
 double gcall_fp(g32 fn, int nargs, ...);		// same, returns st(0)
 uint64_t gcallv(g32 fn, int nargs, const uint32_t *args, double *st0);
+
+// pthread.c
+g32 guest_self(void);	// pthread_self() for the guest. Never used again after the thread ends; a multiple of 16
+extern int fast_mutex;
 
 // thunks.c: host functions the guest can import.
 g32 host_lookup(const char *name);	// stub or data address, 0 if unknown

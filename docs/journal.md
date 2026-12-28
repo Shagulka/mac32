@@ -82,6 +82,12 @@ to the host, so the trace is complete. Measured on the M1 Pro:
 - SSE4.1 (`roundss`) works in 32-bit mode.
 - An `flds` and `fstps` pair costs 36 ns, so a function that returns a float cannot
   take less than that. x87 arithmetic comes on top; compute in SSE.
+- `sinf`, `cosf`, `tanf`, `asinf`, `acosf` take about 42 ns (host: 125 to 145),
+  `atan2f` 44, and `__sincosf`, which returns nothing in st(0), 5 (host: 110). They
+  are at most 1 ulp from macOS's libm: checked for every float up to 2^23 in size,
+  and for 390 million pairs with `atan2f`. Larger arguments go to the host.
+- In a `.macro` without named parameters the assembler takes `$2` in `$28` for an
+  argument. Give the macro a parameter, even one it does not use.
 
 **OpenGL command ring** (`gl_ring.c`, stubs in `tramp.s`). About 45 void OpenGL
 calls are written to a 64 KB buffer in 32-bit code (10 to 20 ns each) and run
@@ -96,6 +102,27 @@ order and the data right are at the top of `gl_ring.c`. Two facts shaped it:
 The Walking Dead's menu scene makes 8,700 OpenGL calls a frame. Host calls of its
 render thread went from 12,500 a frame to 3,800, and the thread's CPU time from 6.0
 to 5.5 ms. The frame rate was at the 60 Hz limit before and after.
+
+**Mutexes** (`pthread.c`, stubs in `tramp.s`). A guest mutex is a lock word in guest
+memory, taken and released in 32-bit code when nobody else wants it: 13 ns for
+the pair instead of 184, and 5 for a recursive mutex the thread already has. The
+host sleeps and wakes with `__ulock_wait`, as libc++ does. Facts behind it:
+
+- A recursive mutex needs to know its thread, and 32-bit code cannot ask. A table
+  gives the guest's `pthread_t` for each 4 KB page of the stacks mac32 made; `esp`
+  is the index. `pthread_self` uses it too. On a stack of the program's own the
+  table has 0, and the host does the work.
+- Nothing may touch the mutex after the store that frees it, since the next holder
+  may destroy it and free the memory. Waking by address is safe then.
+- An unlock goes to the host while OpenGL calls of the thread wait in the ring.
+- A condition variable has a host mutex of its own around the sleep, because the
+  guest mutex is no longer one that `pthread_cond_wait` could release. It counts its
+  waiters in guest memory, so a signal that nobody waits for stays in 32-bit code.
+- Unlike the system's mutexes, these do not lend the waiter's priority to the holder.
+- `MAC32_FAST_MUTEX=0` puts a host mutex behind every guest mutex again.
+
+The Walking Dead locks 5 million times before its menu shows: 72% recursive mutexes
+(a quarter of those already held), 28% normal ones, 14 locks contended.
 
 How the switch is built: `tramp.s` is copied to a low page. `t_call32` goes from
 64 to 32 bits and nests; the saved host rsp is in a pthread TSD slot.

@@ -6,7 +6,8 @@
 // at the thread's next host call of any kind, before the call itself. So OpenGL
 // sees the thread's calls in their order, and nothing the thread does through the
 // host (unlock a mutex, signal a condition, flush the drawable, call into Cocoa)
-// can happen before the OpenGL calls it made earlier.
+// can happen before the OpenGL calls it made earlier. (Mutexes are unlocked in 32-bit
+// code, but not while calls wait here.)
 //
 // The rules that keep it safe for every program:
 // - Arrays are copied into the ring: the program may reuse its memory at once.
@@ -34,10 +35,11 @@ struct glr {			// tramp.s has the offsets (GLR_*)
 	uint32_t client;	// vertex arrays may be in client memory
 	uint32_t abuf, ebuf;	// bound buffers: a name, 0 unknown, NONE
 	uint32_t vao;		// bound vertex array object, UNKNOWN
-	uint32_t pad[9];
+	g32 base;		// wr when nothing is waiting
+	uint32_t pad[8];
 	uint32_t vao_ebuf[NVAO];	// ebuf of each vertex array object
 };
-_Static_assert(offsetof(struct glr, client) == 12 && offsetof(struct glr, vao) == 24 && offsetof(struct glr, vao_ebuf) == 64, "tramp.s GLR_*");
+_Static_assert(offsetof(struct glr, client) == 12 && offsetof(struct glr, vao) == 24 && offsetof(struct glr, base) == 28 && offsetof(struct glr, vao_ebuf) == 64, "tramp.s GLR_*");
 #define NONE    0xffffffffu
 #define UNKNOWN 0xffffffffu
 #define NO_WIN  0xff800000u	// esp - NO_WIN is over 8 MB for every esp
@@ -45,7 +47,6 @@ _Static_assert(offsetof(struct glr, client) == 12 && offsetof(struct glr, vao) =
 #define CMD_MAX (4 * (5 + 64 * 16))	// glUniformMatrix4fv of 64 matrices
 
 extern char t_start[];
-extern const uint32_t glr_rel[], glr_rel_end[];
 struct glr_cmd { const char *name; uint32_t fast, slow, op, pad; };
 extern const struct glr_cmd glr_cmd[], glr_cmd_end[];
 
@@ -270,22 +271,17 @@ static const char *const leaf_fn[] = {
 void glr_init(g32 (*bind)(const char *name, g32 fast))
 {
 	thunk_each(track_pointers);
+	// (pthread_mutex_unlock in tramp.s looks at this even if there is no ring)
+	glr = G2H(low_pages(sizeof *glr, PROT_READ | PROT_WRITE));
+	glr->win = NO_WIN;
+	cpu_reloc(REL_GLR, H2G(glr));
 	const char *e = getenv("MAC32_GL_RING");
 	if (trace_calls || (e && !atoi(e))) return;
 
-	glr = G2H(low_pages(sizeof *glr, PROT_READ | PROT_WRITE));
 	glr_base = low_pages(RING_BYTES, PROT_READ | PROT_WRITE);
-	glr->wr = glr_base;
+	glr->wr = glr->base = glr_base;
 	glr->end = glr_base + RING_BYTES - CMD_MAX;
-	glr->win = NO_WIN;
 	glr->vao = UNKNOWN;
-	for (const uint32_t *r = glr_rel; r < glr_rel_end; r++) {
-		g32 at = cpu_tramp_addr(t_start + *r), v;
-		memcpy(&v, G2H(at), 4);
-		if (v >= sizeof *glr) die("OpenGL ring: bad address field at %#x", at);
-		v += H2G(glr);
-		memcpy(G2H(at), &v, 4);
-	}
 	for (const struct glr_cmd *c = glr_cmd; c < glr_cmd_end; c++) {
 		if (!thunk_find(c->name)) continue;		// this macOS does not have it
 		if (c->op >= sizeof op_fn / sizeof op_fn[0]) die("OpenGL ring: too many commands");
