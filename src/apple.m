@@ -240,6 +240,30 @@ static void t_CFArrayCreate(uint32_t *args, struct hres *r)
 	RET(hobj_wrap((void *)CFArrayCreate(NULL, v, n, cb_dict(A(3)))));
 	free(v);
 }
+struct cf_sort_ctx { g32 fn, ctx; };
+static CFComparisonResult cf_sort_tramp(const void *v1, const void *v2, void *p)
+{
+	struct cf_sort_ctx *c = p;
+	return (CFComparisonResult)(int32_t)gcall(c->fn, 3, hobj_wrap((void *)v1), hobj_wrap((void *)v2), c->ctx);
+}
+static void t_CFArraySortValues(uint32_t *args, struct hres *r)
+{
+	(void)r;
+	CFMutableArrayRef a = hobj_unwrap(A(0));
+	CFRange rng = CFRangeMake((int32_t)A(1), (int32_t)A(2));
+	struct cf_sort_ctx ctx = { A(3), A(4) };
+	if (a && ctx.fn && rng.length > 1) CFArraySortValues(a, rng, cf_sort_tramp, &ctx);
+}
+static void t_CFArrayReplaceValues(uint32_t *args, struct hres *r)
+{
+	(void)r;
+	CFMutableArrayRef a = hobj_unwrap(A(0));
+	CFRange rng = CFRangeMake((int32_t)A(1), (int32_t)A(2));
+	int32_t n = (int32_t)A(4);
+	const void **v = (A(3) && n > 0) ? unwrap_list(A(3), n) : NULL;
+	if (a) CFArrayReplaceValues(a, rng, v, v ? n : 0);
+	free(v);
+}
 static void t_CFDictionaryCreate(uint32_t *args, struct hres *r)
 {
 	int32_t n = (int32_t)A(3);
@@ -387,6 +411,7 @@ static struct hfn apple[] = {
 	D("_kCFBooleanTrue", 4, init_true), D("_kCFBooleanFalse", 4, init_false), D("_kCFNull", 4, init_null),
 	R("_CFDictionaryCreateMutable", t_CFDictionaryCreateMutable), R("_CFArrayCreateMutable", t_CFArrayCreateMutable),
 	R("_CFArrayCreate", t_CFArrayCreate), R("_CFDictionaryCreate", t_CFDictionaryCreate),
+	R("_CFArraySortValues", t_CFArraySortValues), R("_CFArrayReplaceValues", t_CFArrayReplaceValues),
 	G("_CFDictionarySetValue", CFDictionarySetValue, "v:ooo"), G("_CFDictionaryAddValue", CFDictionaryAddValue, "v:ooo"),
 	G("_CFDictionaryRemoveValue", CFDictionaryRemoveValue, "v:oo"),
 	G("_CFDictionaryGetCount", w_CFDictionaryGetCount, "i:o"),
@@ -511,6 +536,7 @@ static struct hfn apple[] = {
 	G("_CGLSetParameter", CGLSetParameter, "i:oup"),
 	G("_CGLGetParameter", CGLGetParameter, "i:oup"),
 	G("_CGLDescribeRenderer", CGLDescribeRenderer, "i:oiup"),
+	G("_CGLErrorString", CGLErrorString, "S:i"),
 	G("_CGLFlushDrawable", CGLFlushDrawable, "i:o"),
 	G("_CGLLockContext", CGLLockContext, "i:o"),
 	G("_CGLUnlockContext", CGLUnlockContext, "i:o"),
