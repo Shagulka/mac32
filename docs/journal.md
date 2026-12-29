@@ -245,6 +245,11 @@ in edx:eax.
 - A main thread that waits on a condition does the window work of other threads
   meanwhile (`main_sleep` in `pthread.c`), or Portal 2's drawing thread, which sets up
   the window while the main one waits for it, would hang.
+- Portal 2's main thread fills buffers and textures while the other one draws, and
+  libtogl has no lock for that. `patches/portal2_drawing_thread.c` puts one around the
+  functions that use the device: tickets, in 32-bit code, so a free lock costs no host
+  call. Standing still in `sp_a1_intro3` the thread gave 174 to 180 frames a
+  second, against 133 to 142 without it (before the lock).
 - A worker thread's screen calls go to the main thread. If the main thread waits
   for an NSLock that worker holds, neither can go on, so it runs those calls
   while it waits. Other kinds of lock still block it.
