@@ -368,7 +368,7 @@ static void t_glMapBuffer(uint32_t *args, struct hres *r)
 {
 	struct mapping *m = mapping_for(A(0), 1);
 	GLint size = 0, flushable = GL_TRUE;
-	if (m && m->has_buf_size) {
+	if (m32_telltale_mode && m && m->has_buf_size) {
 		size = (GLint)m->buf_size;
 		flushable = m->flushable ? GL_TRUE : GL_FALSE;
 	} else {
@@ -1150,7 +1150,7 @@ static void f_glBindBuffer(uint32_t *a, struct hres *r)
 static void f_glBufferData(uint32_t *a, struct hres *r)
 {
 	(void)r;
-	struct mapping *m = mapping_for(a[0], 1);
+	struct mapping *m = m32_telltale_mode ? mapping_for(a[0], 1) : NULL;	// (names are per context: other programs may have several)
 	if (m) {
 		m->buf_size = a[1];
 		m->has_buf_size = 1;
@@ -1187,7 +1187,7 @@ static void f_glBufferSubData(uint32_t *a, struct hres *r)
 static void f_glBufferParameteriAPPLE(uint32_t *a, struct hres *r)
 {
 	(void)r;
-	if (a[1] == GL_BUFFER_FLUSHING_UNMAP_APPLE) {
+	if (m32_telltale_mode && a[1] == GL_BUFFER_FLUSHING_UNMAP_APPLE) {
 		struct mapping *m = mapping_for(a[0], 1);
 		if (m) m->flushable = ((GLint)a[2] != GL_FALSE);
 	}
