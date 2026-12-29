@@ -444,6 +444,15 @@ void thunks_init(void)
 	thunks_audio_init();
 	thunks_sndmgr_init();
 	thunks_openal_init();
+	thunks_legacy_crypto_init();
+	thunks_cf_streams_init();
+	thunks_carbon_menus_init();
+	thunks_carbon_windows_init();
+	thunks_avmedia_init();
+	thunks_file_manager_init();
+	thunks_apple_events_init();
+	thunks_carbon_alerts_init();
+	thunks_opencl_init();
 	thunks_apple2_init();
 	thunks_legacy_init();
 	thunks_cg_init();

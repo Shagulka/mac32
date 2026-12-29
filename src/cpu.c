@@ -305,6 +305,24 @@ int *guest_errno_address(void)
 	return hthread()->guest_errno = G2H(guest_stack_top + 16);
 }
 
+// This thread's guest stack: its lowest address and its size (0 if it has none)
+void cpu_stack_bounds(g32 *base, uint32_t *size)
+{
+	*base = (g32)(uintptr_t)pthread_getspecific(stack_key);
+	*size = *base && guest_stack_top ? guest_stack_top + 64 - *base : 0;
+}
+
+// Give this thread's guest stack back as fresh zeroed pages. The program's
+// initializers ran on it; main runs on it next, and on a Mac it gets stack
+// that nothing has used yet. Some programs read locals they never set and
+// rely on those being zero (Deus Ex: Human Revolution's app object).
+void cpu_fresh_stack(void)
+{
+	g32 base = (g32)(uintptr_t)pthread_getspecific(stack_key);
+	if (!guest_stack_top || !base) return;
+	low_commit(base, guest_stack_top + 64 - base, PROT_READ | PROT_WRITE);
+}
+
 // Where the next guest call's arguments go: well under the current stack
 // pointer if we are already running on a guest stack (inside a host call),
 // else at the top of this thread's guest stack. The gap must cover what

@@ -71,6 +71,8 @@ static inline struct hthread *hthread(void)
 	__asm__("movq %%gs:(%1), %0" : "=r"(t) : "r"(hthread_off));
 	return __builtin_expect(t != NULL, 1) ? t : hthread_new();
 }
+void cpu_stack_bounds(g32 *base, uint32_t *size);	// this thread's guest stack
+void cpu_fresh_stack(void);			// zeroed guest stack for main, after the initializers
 uint64_t gcall(g32 fn, int nargs, ...);
 uint64_t cpu_tsd_get(void);				// host stack slot of t_call32; restore it after
 void cpu_tsd_set(uint64_t v);				// a longjmp out of guest code			// call cdecl guest code, 32-bit args
@@ -91,6 +93,7 @@ const char *hostcall_name(uint32_t idx);
 // Each host object gets one small guest block; the same object always maps
 // to the same block. Guest-class instances keep their 32-bit ivars there.
 g32 hobj_wrap(void *h);
+g32 hobj_wrap_block(void *h, uint32_t size, g32 first_word);	// with room for data after the first word
 void *hobj_unwrap(g32 g);
 g32 guest_cstr(const char *s);	// copy into a recycled guest buffer
 

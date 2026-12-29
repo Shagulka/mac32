@@ -4,7 +4,24 @@
 #include <OpenAL/alc.h>
 #include "thunks.h"
 
+// A function found by name must be one the program can call: the bridge
+// for it if there is one, else none (the address in the host library is
+// 64-bit code).
+static g32 w_alcGetProcAddress(ALCdevice *device, const char *name)
+{
+	char symbol[256];
+	if (!name || !alcGetProcAddress(device, name)) return 0;
+	snprintf(symbol, sizeof symbol, "_%s", name);
+	g32 stub = host_lookup(symbol);
+	if (!stub) LOG("OpenAL: no bridge for %s\n", name);
+	return stub;
+}
+
 static struct hfn al[] = {
+	G("_alcIsExtensionPresent", alcIsExtensionPresent, "b:op"), G("_alcGetEnumValue", alcGetEnumValue, "i:op"),
+	G("_alcGetProcAddress", w_alcGetProcAddress, "u:op"),
+	G("_alDistanceModel", alDistanceModel, "v:i"), G("_alGetFloat", alGetFloat, "f:i"),
+	G("_alListenerfv", alListenerfv, "v:ip"), G("_alSourcefv", alSourcefv, "v:uip"),
 	G("_alcOpenDevice", alcOpenDevice, "o:p"), G("_alcCloseDevice", alcCloseDevice, "b:o"),
 	G("_alcCreateContext", alcCreateContext, "o:op"), G("_alcDestroyContext", alcDestroyContext, "v:o"),
 	G("_alcMakeContextCurrent", alcMakeContextCurrent, "b:o"), G("_alcGetCurrentContext", alcGetCurrentContext, "o:"),

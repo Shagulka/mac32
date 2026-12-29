@@ -10,6 +10,8 @@
 #import <AudioToolbox/AudioToolbox.h>
 #import <CoreAudio/CoreAudio.h>
 #include <mach/mach.h>
+#import <Security/Security.h>
+#include <stdatomic.h>
 #include "thunks.h"
 #include "metal_present.h"
 
@@ -17,6 +19,158 @@
 static float F32(uint32_t w) { float f; memcpy(&f, &w, 4); return f; }
 
 // ---- CoreFoundation -----------------------------------------------------------
+// A function found by name in a system bundle is 64-bit code the program
+// cannot call. It gets the bridge for that function, if there is one and
+// the bundle really has the function. (From the DiRT 3 launcher by PipeKnight.)
+static g32 w_CFBundleGetFunctionPointerForName(CFBundleRef bundle, CFStringRef function)
+{
+	char symbol[512] = "_";
+	if (!bundle || !function || !CFStringGetCString(function, symbol + 1, sizeof symbol - 1, kCFStringEncodingUTF8))
+		return 0;
+	g32 thunk = host_lookup(symbol);
+	if (thunk && CFBundleGetFunctionPointerForName(bundle, function))
+		return thunk;
+	LOG("CFBundle: no guest-callable function %s\n", symbol + 1);
+	return 0;
+}
+
+// CFAllocatorCreate: CoreFoundation gets host callbacks that call the
+// program's own. The program's context is copied, since CoreFoundation
+// keeps using it after the call returns. (From the DiRT 3 launcher by
+// PipeKnight.)
+struct allocator32 {
+	uint32_t version;
+	g32 info, retain, release, description, allocate, reallocate, deallocate, preferred;
+};
+
+struct allocator_bridge {
+	struct allocator32 guest;
+	atomic_uint references;
+};
+
+static const void *retain_allocator_info(const void *info)
+{
+	struct allocator_bridge *bridge = (void *)info;
+	if (bridge->guest.retain)
+		bridge->guest.info = (g32)gcall(bridge->guest.retain, 1, bridge->guest.info);
+	atomic_fetch_add_explicit(&bridge->references, 1, memory_order_relaxed);
+	return bridge;
+}
+
+static void drop_allocator_bridge(struct allocator_bridge *bridge)
+{
+	if (atomic_fetch_sub_explicit(&bridge->references, 1, memory_order_acq_rel) == 1)
+		free(bridge);
+}
+
+static void release_allocator_info(const void *info)
+{
+	struct allocator_bridge *bridge = (void *)info;
+	if (bridge->guest.release)
+		gcall(bridge->guest.release, 1, bridge->guest.info);
+	drop_allocator_bridge(bridge);
+}
+
+static CFStringRef describe_allocator_info(const void *info)
+{
+	const struct allocator_bridge *bridge = info;
+	return hobj_unwrap((g32)gcall(bridge->guest.description, 1, bridge->guest.info));
+}
+
+static void *allocate_with_guest(CFIndex size, CFOptionFlags hint, void *info)
+{
+	const struct allocator_bridge *bridge = info;
+	if (size < 0 || size > INT32_MAX) return NULL;
+	g32 p = (g32)gcall(bridge->guest.allocate, 3, (uint32_t)size, (uint32_t)hint, bridge->guest.info);
+	return p ? G2H(p) : NULL;
+}
+
+static void *reallocate_with_guest(void *ptr, CFIndex size, CFOptionFlags hint, void *info)
+{
+	const struct allocator_bridge *bridge = info;
+	if ((uintptr_t)ptr >= LOW_END || size < 0 || size > INT32_MAX) return NULL;
+	g32 p = (g32)gcall(bridge->guest.reallocate, 4, H2G(ptr), (uint32_t)size,
+		(uint32_t)hint, bridge->guest.info);
+	return p ? G2H(p) : NULL;
+}
+
+static void deallocate_with_guest(void *ptr, void *info)
+{
+	const struct allocator_bridge *bridge = info;
+	if ((uintptr_t)ptr >= LOW_END) die("CFAllocator: pointer outside guest address space");
+	gcall(bridge->guest.deallocate, 2, H2G(ptr), bridge->guest.info);
+}
+
+static CFIndex preferred_guest_size(CFIndex size, CFOptionFlags hint, void *info)
+{
+	const struct allocator_bridge *bridge = info;
+	if (size < 0 || size > INT32_MAX) return size;
+	return (int32_t)gcall(bridge->guest.preferred, 3, (uint32_t)size,
+		(uint32_t)hint, bridge->guest.info);
+}
+
+static void t_CFAllocatorCreate(uint32_t *args, struct hres *r)
+{
+	const struct allocator32 *guest = A(1) ? G2H(A(1)) : NULL;
+	if (!guest || guest->version != 0 || !guest->allocate) { RET(0); return; }
+	struct allocator_bridge *bridge = malloc(sizeof *bridge);
+	if (!bridge) { RET(0); return; }
+	bridge->guest = *guest;
+	atomic_init(&bridge->references, 1);
+	CFAllocatorContext host = {
+		.version = 0,
+		.info = bridge,
+		.retain = retain_allocator_info,
+		.release = release_allocator_info,
+		.copyDescription = guest->description ? describe_allocator_info : NULL,
+		.allocate = allocate_with_guest,
+		.reallocate = guest->reallocate ? reallocate_with_guest : NULL,
+		.deallocate = guest->deallocate ? deallocate_with_guest : NULL,
+		.preferredSize = guest->preferred ? preferred_guest_size : NULL,
+	};
+	CFAllocatorRef allocator = CFAllocatorCreate(hobj_unwrap(A(0)), &host);
+	drop_allocator_bridge(bridge);
+	RET(hobj_wrap((void *)allocator));
+}
+
+// Memory asked of an allocator directly must be below 4 GB. An allocator the
+// program made already hands out its own memory; for the system ones, whose
+// memory the program could not address, the guest heap stands in.
+static int allocator_is_guest(CFAllocatorRef a)
+{
+	if (!a) a = CFAllocatorGetDefault();
+	CFAllocatorContext c;
+	CFAllocatorGetContext(a, &c);
+	return c.allocate == allocate_with_guest;
+}
+
+static g32 w_CFAllocatorAllocate(CFAllocatorRef a, int32_t size, uint32_t hint)
+{
+	if (size <= 0) return 0;
+	if (!allocator_is_guest(a)) return gmalloc((uint32_t)size);
+	void *p = CFAllocatorAllocate(a, size, hint);
+	return p ? H2G(p) : 0;
+}
+
+static g32 w_CFAllocatorReallocate(CFAllocatorRef a, g32 ptr, int32_t size, uint32_t hint)
+{
+	if (!allocator_is_guest(a)) {
+		// CFAllocatorReallocate: no pointer allocates, no size frees
+		if (ptr && size <= 0) { gfree(ptr); return 0; }
+		if (size <= 0) return 0;
+		return ptr ? grealloc(ptr, (uint32_t)size) : gmalloc((uint32_t)size);
+	}
+	void *p = CFAllocatorReallocate(a, ptr ? G2H(ptr) : NULL, size, hint);
+	return p ? H2G(p) : 0;
+}
+
+static void w_CFAllocatorDeallocate(CFAllocatorRef a, g32 ptr)
+{
+	if (!ptr) return;
+	if (!allocator_is_guest(a)) gfree(ptr);
+	else CFAllocatorDeallocate(a, G2H(ptr));
+}
+
 static void t_CFDictionaryGetValueIfPresent(uint32_t *args, struct hres *r)
 {
 	const void *v = NULL;
@@ -208,9 +362,33 @@ static void t_IOPMAssertionCreateWithDescription(uint32_t *args, struct hres *r)
 static int w_IOPMAssertionRelease(uint32_t id) { return IOPMAssertionRelease(id); }
 
 // ---- keyboard layout ---------------------------------------------------------------------
-static TISInputSourceRef w_TISCopyCurrentKeyboardLayoutInputSource(void) { return TISCopyCurrentKeyboardLayoutInputSource(); }
-static void *w_TISGetInputSourceProperty(TISInputSourceRef s, CFStringRef k) { return TISGetInputSourceProperty(s, k); }
+// Text Input Sources must be asked on the main thread (on macOS 26 a call from
+// another thread stops the process with SIGILL); the game asks from its own.
+static void *tis_main(void *(^f)(void))
+{
+	if ([NSThread isMainThread]) return f();
+	__block void *v;
+	dispatch_sync(dispatch_get_main_queue(), ^{ v = f(); });
+	return v;
+}
+static TISInputSourceRef w_TISCopyCurrentKeyboardLayoutInputSource(void) { return tis_main(^{ return (void *)TISCopyCurrentKeyboardLayoutInputSource(); }); }
+static void *w_TISGetInputSourceProperty(TISInputSourceRef s, CFStringRef k) { return tis_main(^{ return TISGetInputSourceProperty(s, k); }); }
 static void init_uchr(g32 a) { U32(a) = hobj_wrap((void *)kTISPropertyUnicodeKeyLayoutData); }
+static void init_ascii_capable(g32 a) { U32(a) = hobj_wrap((void *)kTISPropertyInputSourceIsASCIICapable); }
+static void init_source_changed(g32 a) { U32(a) = hobj_wrap((void *)kTISNotifySelectedKeyboardInputSourceChanged); }
+static TISInputSourceRef w_TISCopyCurrentKeyboardInputSource(void) { return tis_main(^{ return (void *)TISCopyCurrentKeyboardInputSource(); }); }
+static TISInputSourceRef w_TISCopyCurrentASCIICapableKeyboardInputSource(void)
+{
+	return tis_main(^{ return (void *)TISCopyCurrentASCIICapableKeyboardInputSource(); });
+}
+static TISInputSourceRef w_TISCopyCurrentASCIICapableKeyboardLayoutInputSource(void)
+{
+	return tis_main(^{ return (void *)TISCopyCurrentASCIICapableKeyboardLayoutInputSource(); });
+}
+static OSStatus w_TISSelectInputSource(TISInputSourceRef source)
+{
+	return (OSStatus)(intptr_t)tis_main(^{ return (void *)(intptr_t)TISSelectInputSource(source); });
+}
 static void t_UCKeyTranslate(uint32_t *args, struct hres *r)
 {
 	UniCharCount len = 0;
@@ -219,10 +397,72 @@ static void t_UCKeyTranslate(uint32_t *args, struct hres *r)
 	U32(A(8)) = (uint32_t)len;
 	RET(rc);
 }
+// Keyboard Layout Services (KL*), 32-bit only: the current layout is its
+// Text Input Source, and its properties come from there. The uchr data is
+// copied once into guest memory, where UCKeyTranslate can read it.
+enum { kl_uchr_data = 1, kl_identifier = 2, kl_localized_name = 4, kl_name = 5, kl_kind = 7, kl_language_code = 9 };
+static TISInputSourceRef kl_layout;
+static g32 kl_layout_handle, kl_uchr;
+static void t_KLGetCurrentKeyboardLayout(uint32_t *args, struct hres *r)
+{
+	if (!A(0)) { RET(paramErr); return; }
+	TISInputSourceRef current = w_TISCopyCurrentKeyboardLayoutInputSource();
+	if (!current) { RET(paramErr); return; }
+	if (kl_layout && CFEqual(current, kl_layout)) CFRelease(current);
+	else {	// a new layout: kept for the life of the program, as Carbon did
+		kl_layout = current;
+		kl_layout_handle = hobj_wrap((void *)current);
+		kl_uchr = 0;
+	}
+	U32(A(0)) = kl_layout_handle;
+	RET(noErr);
+}
+static void t_KLGetKeyboardLayoutProperty(uint32_t *args, struct hres *r)
+{
+	TISInputSourceRef layout = A(0) ? hobj_unwrap(A(0)) : NULL;
+	if (!layout || !A(2)) { RET(paramErr); return; }
+	g32 value = 0;
+	switch (A(1)) {
+	case kl_uchr_data: {
+		CFDataRef data = w_TISGetInputSourceProperty(layout, kTISPropertyUnicodeKeyLayoutData);
+		if (!data) { RET(paramErr); return; }
+		if (!kl_uchr || layout != kl_layout) {
+			value = gmalloc((uint32_t)CFDataGetLength(data));
+			memcpy(G2H(value), CFDataGetBytePtr(data), (size_t)CFDataGetLength(data));
+			if (layout == kl_layout) kl_uchr = value;
+		} else value = kl_uchr;
+		break;
+	}
+	case kl_identifier: value = 0; break;		// no KCHR resource ID; 0 is U.S.
+	case kl_kind: value = 2; break;			// kKLuchrKind
+	case kl_localized_name: case kl_name:
+		value = hobj_wrap(w_TISGetInputSourceProperty(layout, kTISPropertyLocalizedName));
+		break;
+	case kl_language_code: {
+		CFArrayRef languages = w_TISGetInputSourceProperty(layout, kTISPropertyInputSourceLanguages);
+		if (!languages || !CFArrayGetCount(languages)) { RET(paramErr); return; }
+		value = hobj_wrap((void *)CFArrayGetValueAtIndex(languages, 0));
+		break;
+	}
+	default: RET(paramErr); return;
+	}
+	U32(A(2)) = value;
+	RET(noErr);
+}
 static uint32_t w_KBGetLayoutType(int t) { return KBGetLayoutType((SInt16)t); }
 static uint32_t w_LMGetKbdType(void) { return LMGetKbdType(); }
 
 // ---- AppKit and Launch Services ---------------------------------------------------------
+// (from the DiRT 3 launcher by PipeKnight)
+static void t_LSCopyDisplayNameForURL(uint32_t *args, struct hres *r)
+{
+	if (!A(1)) { RET(paramErr); return; }
+	CFStringRef name = NULL;
+	OSStatus status = LSCopyDisplayNameForURL(hobj_unwrap(A(0)), &name);
+	if (!status) U32(A(1)) = hobj_wrap((void *)name);
+	RET(status);
+}
+
 static void t_LSOpenCFURLRef(uint32_t *args, struct hres *r)
 {
 	if (A(1)) U32(A(1)) = 0;
@@ -334,6 +574,32 @@ static void t_CGReleaseDisplays(uint32_t *args, struct hres *r)
 static void t_nsvErr(uint32_t *args, struct hres *r) { (void)args; RET(-35); }
 static void t_palette_new(uint32_t *args, struct hres *r) { (void)args; RET(hobj_wrap((void *)kCFNull)); }
 
+// code signing: "self" is the program, not the mac32 process it runs in, so
+// SecCodeCopySelf hands out the static code of the program's bundle (or
+// executable), and validity checks on static code go to SecStaticCode
+extern void *guest_main_cfbundle(void);
+extern Boolean guest_has_bundle(void);
+static OSStatus w_SecCodeCopySelf(uint32_t flags, SecStaticCodeRef *out)
+{
+	if (!out) return errSecCSInvalidObjectRef;
+	CFURLRef url = NULL;
+	if (guest_has_bundle()) url = CFBundleCopyBundleURL(guest_main_cfbundle());
+	else {
+		const char *path = macho_image_name(0);
+		if (path) url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)path, (CFIndex)strlen(path), false);
+	}
+	if (!url) return SecCodeCopySelf(flags, (SecCodeRef *)out);
+	OSStatus status = SecStaticCodeCreateWithPath(url, kSecCSDefaultFlags, out);
+	CFRelease(url);
+	return status;
+}
+static OSStatus w_SecCodeCheckValidity(CFTypeRef code, uint32_t flags, SecRequirementRef requirement)
+{
+	if (code && CFGetTypeID(code) == SecStaticCodeGetTypeID())
+		return SecStaticCodeCheckValidity((SecStaticCodeRef)code, flags, requirement);
+	return SecCodeCheckValidity((SecCodeRef)code, flags, requirement);
+}
+
 static struct hfn apple2_fns[] = {
 	G("_CFArrayExchangeValuesAtIndices", CFArrayExchangeValuesAtIndices, "v:oii"),
 	R("_CFDictionaryGetValueIfPresent", t_CFDictionaryGetValueIfPresent),
@@ -345,7 +611,17 @@ static struct hfn apple2_fns[] = {
 	G("_CFRunLoopStop", CFRunLoopStop, "v:o"), G("_CFRunLoopWakeUp", CFRunLoopWakeUp, "v:o"),
 	D("_kCFRunLoopDefaultMode", 4, init_rlmode), D("_kCFRunLoopCommonModes", 4, init_rlcommon),
 	G("_CFRunLoopRemoveSource", CFRunLoopRemoveSource, "v:ooo"),
+	// code signing: the answers are about the program (see w_SecCodeCopySelf)
+	G("_SecRequirementCreateWithString", SecRequirementCreateWithString, "i:ouO"),
+	G("_SecRequirementCreateWithData", SecRequirementCreateWithData, "i:ouO"),
+	G("_SecCodeCopySelf", w_SecCodeCopySelf, "i:uO"), G("_SecCodeCheckValidity", w_SecCodeCheckValidity, "i:ouo"),
+	R("_CFAllocatorCreate", t_CFAllocatorCreate),
+	G("_CFAllocatorAllocate", w_CFAllocatorAllocate, "u:oiu"),
+	G("_CFAllocatorReallocate", w_CFAllocatorReallocate, "u:ouiu"),
+	G("_CFAllocatorDeallocate", w_CFAllocatorDeallocate, "v:ou"),
 	G("_CFBundleGetInfoDictionary", CFBundleGetInfoDictionary, "o:o"),
+	G("_CFBundleGetFunctionPointerForName", w_CFBundleGetFunctionPointerForName, "u:oo"),
+	G("_CFURLWriteBookmarkDataToFile", CFURLWriteBookmarkDataToFile, "b:oouO"),	// options: unsigned long
 	// a real event tap needs the Accessibility permission, which mac32 does not
 	// have: return no tap, as macOS does (SDL copes; VLC 1.1's media keys assert).
 	// MAC32_FAKE_EVENT_TAP=1 hands out a port that never fires instead.
@@ -399,9 +675,17 @@ static struct hfn apple2_fns[] = {
 	G("_CVDisplayLinkRelease", w_CVDisplayLinkRelease, "v:o"),
 
 	G("_IOHIDManagerCreate", w_IOHIDManagerCreate, "o:pu"),
+	// devices, elements and values: none reach the program (no devices are shown)
+	// but the calls are bound, and type IDs answer CFGetTypeID comparisons
+	G("_IOHIDManagerGetTypeID", IOHIDManagerGetTypeID, "u:"), G("_IOHIDDeviceGetProperty", IOHIDDeviceGetProperty, "o:oo"),
+	G("_IOHIDDeviceUnscheduleFromRunLoop", IOHIDDeviceUnscheduleFromRunLoop, "v:ooo"),
+	G("_IOHIDElementGetCookie", IOHIDElementGetCookie, "u:o"), G("_IOHIDElementGetDevice", IOHIDElementGetDevice, "o:o"),
+	G("_IOHIDElementGetUsage", IOHIDElementGetUsage, "u:o"), G("_IOHIDElementGetUsagePage", IOHIDElementGetUsagePage, "u:o"),
+	G("_IOHIDValueGetElement", IOHIDValueGetElement, "o:o"), G("_IOHIDValueGetIntegerValue", IOHIDValueGetIntegerValue, "i:o"),
+	G("_IOHIDValueGetTimeStamp", IOHIDValueGetTimeStamp, "l:o"),
 	G("_IOHIDManagerSetDeviceMatchingMultiple", w_IOHIDManagerSetDeviceMatchingMultiple, "v:oo"),
 	R("_IOHIDManagerRegisterDeviceMatchingCallback", t_nothing),
-	R("_IOHIDManagerRegisterDeviceRemovalCallback", t_nothing),
+	R("_IOHIDManagerRegisterDeviceRemovalCallback", t_nothing), R("_IOHIDManagerRegisterInputValueCallback", t_nothing),
 	R("_IOHIDManagerScheduleWithRunLoop", t_nothing), R("_IOHIDManagerUnscheduleFromRunLoop", t_nothing),
 	R("_IOHIDManagerOpen", t_zero), R("_IOHIDManagerClose", t_zero), R("_IOHIDManagerCopyDevices", t_zero),
 	R("_IOServiceAddMatchingNotification", t_IOServiceAddMatchingNotification),
@@ -421,13 +705,21 @@ static struct hfn apple2_fns[] = {
 	G("_TISCopyCurrentKeyboardLayoutInputSource", w_TISCopyCurrentKeyboardLayoutInputSource, "o:"),
 	G("_TISGetInputSourceProperty", w_TISGetInputSourceProperty, "o:oo"),
 	D("_kTISPropertyUnicodeKeyLayoutData", 4, init_uchr),
+	D("_kTISPropertyInputSourceIsASCIICapable", 4, init_ascii_capable),
+	D("_kTISNotifySelectedKeyboardInputSourceChanged", 4, init_source_changed),
+	G("_TISCopyCurrentKeyboardInputSource", w_TISCopyCurrentKeyboardInputSource, "o:"),
+	G("_TISCopyCurrentASCIICapableKeyboardInputSource", w_TISCopyCurrentASCIICapableKeyboardInputSource, "o:"),
+	G("_TISCopyCurrentASCIICapableKeyboardLayoutInputSource", w_TISCopyCurrentASCIICapableKeyboardLayoutInputSource, "o:"),
+	G("_TISSelectInputSource", w_TISSelectInputSource, "i:o"),
+	G("_GetKeys", GetKeys, "v:p"),	// KeyMap: 16 bytes on both
 	R("_UCKeyTranslate", t_UCKeyTranslate),
 	// legacy KeyTranslate: "no character". Unreachable today (GetScriptManagerVariable
 	// returns 0, so DOSBox and ScummVM take other paths), but they import it.
 	R("_KeyTranslate", t_zero),
+	R("_KLGetCurrentKeyboardLayout", t_KLGetCurrentKeyboardLayout), R("_KLGetKeyboardLayoutProperty", t_KLGetKeyboardLayoutProperty),
 	G("_KBGetLayoutType", w_KBGetLayoutType, "u:i"), G("_LMGetKbdType", w_LMGetKbdType, "u:"),
 
-	D("_kUTTypeFileURL", 4, init_utfileurl), R("_LSOpenCFURLRef", t_LSOpenCFURLRef), R("_NSMouseInRect", t_NSMouseInRect), R("_NSRectFill", t_NSRectFill),
+	D("_kUTTypeFileURL", 4, init_utfileurl), R("_LSOpenCFURLRef", t_LSOpenCFURLRef), R("_LSCopyDisplayNameForURL", t_LSCopyDisplayNameForURL), R("_NSMouseInRect", t_NSMouseInRect), R("_NSRectFill", t_NSRectFill),
 	G("_NSSearchPathForDirectoriesInDomains", w_NSSearchPathForDirectoriesInDomains, "o:uui"),
 
 	R("_Microseconds", t_Microseconds), R("_NSUnLinkModule", t_one), R("_WaitNextEvent", t_zero),

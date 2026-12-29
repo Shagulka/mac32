@@ -139,6 +139,58 @@ static const struct legacy legacy_ifaces[] = {
 		"DEPRECATED_Set_SteamAPI_CPostAPIResultInProcess", "DEPRECATED_Remove_SteamAPI_CPostAPIResultInProcess",
 		"Set_SteamAPI_CCheckCallbackRegisteredInProcess", "GetISteamInventory", "GetISteamVideo",
 		"GetISteamParentalSettings", NULL } },
+	// Steamworks 1.2x (Deus Ex: Human Revolution); order from the Open Steamworks headers
+	{ "SteamClient012", "SteamClient020", {
+		"CreateSteamPipe", "BReleaseSteamPipe", "ConnectToGlobalUser", "CreateLocalUser", "ReleaseUser",
+		"GetISteamUser", "GetISteamGameServer", "SetLocalIPBinding", "GetISteamFriends", "GetISteamUtils",
+		"GetISteamMatchmaking", "GetISteamMatchmakingServers", "GetISteamGenericInterface", "GetISteamUserStats",
+		"GetISteamGameServerStats", "GetISteamApps", "GetISteamNetworking", "GetISteamRemoteStorage",
+		"GetISteamScreenshots", "RunFrame", "GetIPCCallCount", "SetWarningMessageHook", "BShutdownIfAllPipesClosed",
+		"GetISteamHTTP", "DEPRECATED_GetISteamUnifiedMessages", "GetISteamController", NULL } },
+	{ "SteamUser016", "SteamUser021", {
+		"GetHSteamUser", "BLoggedOn", "GetSteamID", "InitiateGameConnection", "TerminateGameConnection",
+		"TrackAppUsageEvent", "GetUserDataFolder", "StartVoiceRecording", "StopVoiceRecording", "GetAvailableVoice",
+		"GetVoice", "DecompressVoice", "GetVoiceOptimalSampleRate", "GetAuthSessionTicket", "BeginAuthSession",
+		"EndAuthSession", "CancelAuthTicket", "UserHasLicenseForApp", "BIsBehindNAT", "AdvertiseGame",
+		"RequestEncryptedAppTicket", "GetEncryptedAppTicket", NULL } },
+	{ "SteamFriends013", "SteamFriends017", {
+		"GetPersonaName", "SetPersonaName", "GetPersonaState", "GetFriendCount", "GetFriendByIndex",
+		"GetFriendRelationship", "GetFriendPersonaState", "GetFriendPersonaName", "GetFriendGamePlayed",
+		"GetFriendPersonaNameHistory", "HasFriend", "GetClanCount", "GetClanByIndex", "GetClanName", "GetClanTag",
+		"GetClanActivityCounts", "DownloadClanActivityCounts", "GetFriendCountFromSource",
+		"GetFriendFromSourceByIndex", "IsUserInSource", "SetInGameVoiceSpeaking", "ActivateGameOverlay",
+		"ActivateGameOverlayToUser", "ActivateGameOverlayToWebPage", "ActivateGameOverlayToStore", "SetPlayedWith",
+		"ActivateGameOverlayInviteDialog", "GetSmallFriendAvatar", "GetMediumFriendAvatar", "GetLargeFriendAvatar",
+		"RequestUserInformation", "RequestClanOfficerList", "GetClanOwner", "GetClanOfficerCount",
+		"GetClanOfficerByIndex", "GetUserRestrictions", "SetRichPresence", "ClearRichPresence",
+		"GetFriendRichPresence", "GetFriendRichPresenceKeyCount", "GetFriendRichPresenceKeyByIndex",
+		"RequestFriendRichPresence", "InviteUserToGame", "GetCoplayFriendCount", "GetCoplayFriend",
+		"GetFriendCoplayTime", "GetFriendCoplayGame", "JoinClanChatRoom", "LeaveClanChatRoom",
+		"GetClanChatMemberCount", "GetChatMemberByIndex", "SendClanChatMessage", "GetClanChatMessage",
+		"IsClanChatAdmin", "IsClanChatWindowOpenInSteam", "OpenClanChatWindowInSteam", "CloseClanChatWindowInSteam",
+		"SetListenForFriendsMessages", "ReplyToFriendMessage", "GetFriendMessage", "GetFollowerCount",
+		"IsFollowing", "EnumerateFollowingList", NULL } },
+	{ "SteamUtils005", "SteamUtils010", {
+		"GetSecondsSinceAppActive", "GetSecondsSinceComputerActive", "GetConnectedUniverse", "GetServerRealTime",
+		"GetIPCountry", "GetImageSize", "GetImageRGBA", "GetCSERIPPort", "GetCurrentBatteryPower", "GetAppID",
+		"SetOverlayNotificationPosition", "IsAPICallCompleted", "GetAPICallFailureReason", "GetAPICallResult",
+		"RunFrame", "GetIPCCallCount", "SetWarningMessageHook", "IsOverlayEnabled", "BOverlayNeedsPresent",
+		"CheckFileSignature", "ShowGamepadTextInput", "GetEnteredGamepadTextLength", "GetEnteredGamepadTextInput",
+		NULL } },
+	{ "STEAMREMOTESTORAGE_INTERFACE_VERSION010", "STEAMREMOTESTORAGE_INTERFACE_VERSION016", {
+		"FileWrite", "FileRead", "FileForget", "FileDelete", "FileShare", "SetSyncPlatforms", "FileWriteStreamOpen",
+		"FileWriteStreamWriteChunk", "FileWriteStreamClose", "FileWriteStreamCancel", "FileExists", "FilePersisted",
+		"GetFileSize", "GetFileTimestamp", "GetSyncPlatforms", "GetFileCount", "GetFileNameAndSize", "GetQuota",
+		"IsCloudEnabledForAccount", "IsCloudEnabledForApp", "SetCloudEnabledForApp", "UGCDownload",
+		"GetUGCDownloadProgress", "GetUGCDetails", "UGCRead", "GetCachedUGCCount", "GetCachedUGCHandle",
+		"PublishWorkshopFile", "CreatePublishedFileUpdateRequest", "UpdatePublishedFileFile",
+		"UpdatePublishedFilePreviewFile", "UpdatePublishedFileTitle", "UpdatePublishedFileDescription",
+		"UpdatePublishedFileVisibility", "UpdatePublishedFileTags", "CommitPublishedFileUpdate",
+		"GetPublishedFileDetails", "DeletePublishedFile", "EnumerateUserPublishedFiles", "SubscribePublishedFile",
+		"EnumerateUserSubscribedFiles", "UnsubscribePublishedFile", "UpdatePublishedFileSetChangeDescription",
+		"GetPublishedItemVoteDetails", "UpdateUserPublishedItemVote", "GetUserPublishedItemVoteDetails",
+		"EnumerateUserSharedWorkshopFiles", "PublishVideo", "SetUserPublishedFileAction",
+		"EnumeratePublishedFilesByUserAction", "EnumeratePublishedWorkshopFiles", "UGCDownloadToLocation", NULL } },
 	{ 0 }
 };
 // methods only old versions have
@@ -174,10 +226,13 @@ static const struct siface *legacy_iface(const char *version)
 		for (int k = 0; k < n; k++) {
 			const char *want = lg->names[k];
 			const struct smethod *src = NULL;
+			int nth = 0;	// an overload (GetStat for int32, then float) takes the same-numbered one
+			for (int j = 0; j < k; j++) nth += !strcmp(lg->names[j], want);
 			for (int j = 0; j < from->n && !src; j++) {
 				const char *have = from->m[j].name;
 				size_t wl = strlen(want);
-				if (!strcmp(have, want) || (!strncmp(have, want, wl) && !strcmp(have + wl, "_DEPRECATED"))) src = &from->m[j];
+				if ((!strcmp(have, want) || (!strncmp(have, want, wl) && !strcmp(have + wl, "_DEPRECATED"))) && nth-- == 0)
+					src = &from->m[j];
 			}
 			for (int j = 0; legacy_extra[j].name && !src; j++) if (!strcmp(legacy_extra[j].name, want)) src = &legacy_extra[j];
 			m[k] = src ? *src : (struct smethod){ want, NULL, "X:o", 0, -1 };
@@ -187,7 +242,7 @@ static const struct siface *legacy_iface(const char *version)
 		}
 		struct siface *in = calloc(1, sizeof *in);
 		*in = (struct siface){ from->cls, lg->version, n, m };
-		LOG("steam: %s laid out from the older SDK order (%d methods)\\n", version, n);
+		LOG("steam: %s laid out from the older SDK order (%d methods)\n", version, n);
 		return made[L] = in;
 	}
 	return NULL;

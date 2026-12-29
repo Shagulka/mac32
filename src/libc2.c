@@ -88,6 +88,14 @@ static void t_fscanf(uint32_t *args, struct hres *r)
 	RET(do_sscanf(line, G2H(A(1)), &args[2]));
 }
 
+static void t_sscanf_l(uint32_t *args, struct hres *r) { RET(do_sscanf(G2H(A(0)), G2H(A(2)), &args[3])); }	// locale ignored
+static void t_vfscanf(uint32_t *args, struct hres *r)
+{
+	char line[4096];
+	if (!fgets(line, sizeof line, gfile_host(A(0)))) { RET(EOF); return; }
+	RET(do_sscanf(line, G2H(A(1)), G2H(A(2))));
+}
+
 // ---- stat: old i386 layout (32-bit ino), 96 bytes --------------------------
 static void stat_to_guest(const struct stat *s, g32 g)
 {
@@ -490,9 +498,11 @@ static void r_floorf(uint32_t *a, struct hres *r) { float x; memcpy(&x, &a[0], 4
 static void r_ceilf(uint32_t *a, struct hres *r) { float x; memcpy(&x, &a[0], 4); r->st0 = ceilf(x); r->flags |= F_ST0; }
 
 static struct hfn libc2[] = {
-	R("_sscanf", t_sscanf), R("_vsscanf", t_vsscanf), R("_fscanf", t_fscanf),
+	R("_sscanf", t_sscanf), R("_vsscanf", t_vsscanf), R("_fscanf", t_fscanf), R("_vfscanf", t_vfscanf), R("_sscanf_l", t_sscanf_l),
 	R("_stat", t_stat), R("_lstat", t_lstat), R("_fstat", t_fstat),
 	R("_stat$INODE64", t_stat64), R("_lstat$INODE64", t_lstat64), R("_fstat$INODE64", t_fstat64),
+	// the 10.5 names for the same 64-bit-inode calls and layout
+	R("_stat64", t_stat64), R("_lstat64", t_lstat64), R("_fstat64", t_fstat64),
 	G("_open", w_open, "i:pii"), G("_close", close, "i:i"),
 	G("_read", w_read, "i:ipu"), G("_write", w_write, "i:ipu"),
 	G("_pread", w_pread, "i:ipul"), G("_pwrite", w_pwrite, "i:ipul"),

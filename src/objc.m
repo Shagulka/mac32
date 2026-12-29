@@ -25,6 +25,7 @@
 - (void)invokeUsingIMP:(IMP)imp;
 @end
 
+
 static pthread_mutex_t lk = PTHREAD_RECURSIVE_MUTEX_INITIALIZER;
 static int want_foreground;	// see mac32_become_foreground
 
@@ -289,7 +290,60 @@ void objc_image_loaded(struct image *img)
 // ---- type encodings ---------------------------------------------------------
 static const char *skipq(const char *t) { while (*t && strchr("rnNoORV", *t)) t++; return t; }
 
-enum st_kind { ST_NONE, ST_RECT, ST_PAIR_F, ST_PAIR_U };
+enum st_kind { ST_NONE, ST_RECT, ST_PAIR_F, ST_PAIR_U, ST_RAW };
+
+// Structs of fixed-width integers laid out alike on both sides (CMTime,
+// CMTimeRange, ...) are copied as they are. Walks one struct encoding,
+// returning its end, or NULL when a member differs (pointers, longs, floats
+// and padding that i386's 4-byte alignment of 8-byte members would change).
+struct raw_layout { size_t off32, off64, align32, align64; };
+static const char *raw_walk(const char *t, struct raw_layout *l)
+{
+	t = strchr(t, '=');
+	if (!t) return NULL;
+	struct raw_layout in = { 0, 0, 1, 1 };
+	for (t++; *t && *t != '}';) {
+		size_t size;
+		if (*t == '{') {
+			struct raw_layout sub;
+			if (!(t = raw_walk(t, &sub))) return NULL;
+			in.off32 = (in.off32 + sub.align32 - 1) / sub.align32 * sub.align32;
+			in.off64 = (in.off64 + sub.align64 - 1) / sub.align64 * sub.align64;
+			if (in.off32 != in.off64 || sub.off32 != sub.off64) return NULL;
+			in.off32 += sub.off32; in.off64 += sub.off64;
+			if (sub.align32 > in.align32) in.align32 = sub.align32;
+			if (sub.align64 > in.align64) in.align64 = sub.align64;
+			continue;
+		}
+		switch (*t++) {
+		case 'c': case 'C': case 'B': size = 1; break;
+		case 's': case 'S': size = 2; break;
+		case 'i': case 'I': size = 4; break;
+		case 'q': case 'Q': size = 8; break;
+		default: return NULL;
+		}
+		size_t a32 = size < 4 ? size : 4, a64 = size;
+		in.off32 = (in.off32 + a32 - 1) / a32 * a32;
+		in.off64 = (in.off64 + a64 - 1) / a64 * a64;
+		if (in.off32 != in.off64) return NULL;
+		in.off32 += size; in.off64 += size;
+		if (a32 > in.align32) in.align32 = a32;
+		if (a64 > in.align64) in.align64 = a64;
+	}
+	if (*t != '}') return NULL;
+	in.off32 = (in.off32 + in.align32 - 1) / in.align32 * in.align32;
+	in.off64 = (in.off64 + in.align64 - 1) / in.align64 * in.align64;
+	*l = in;
+	return t + 1;
+}
+// the size of a struct copied as it is, or 0
+static size_t raw_size(const char *t)
+{
+	struct raw_layout l;
+	if (*t != '{' || !raw_walk(t, &l) || l.off32 != l.off64 || l.off32 % 4 || l.off32 > 64) return 0;
+	return l.off32;
+}
+
 static enum st_kind struct_kind(const char *t)
 {
 	if (*t != '{') return ST_NONE;
@@ -297,7 +351,7 @@ static enum st_kind struct_kind(const char *t)
 	if (!strncmp(t, "{CGPoint=", 9) || !strncmp(t, "{CGSize=", 8) ||
 	    !strncmp(t, "{_NSPoint=", 10) || !strncmp(t, "{_NSSize=", 9)) return ST_PAIR_F;
 	if (!strncmp(t, "{_NSRange=", 10)) return ST_PAIR_U;
-	return ST_NONE;
+	return raw_size(t) ? ST_RAW : ST_NONE;
 }
 
 #include "objc_cgfloat.h"
@@ -355,6 +409,7 @@ static int arg_g2h(const char *t, const uint32_t *g, void *out, g32 *outparam, i
 		case ST_RECT: memcpy(f, g, 16); for (int i = 0; i < 4; i++) ((double *)out)[i] = f[i]; return 4;
 		case ST_PAIR_F: memcpy(f, g, 8); ((double *)out)[0] = f[0]; ((double *)out)[1] = f[1]; return 2;
 		case ST_PAIR_U: ((uint64_t *)out)[0] = g[0]; ((uint64_t *)out)[1] = g[1]; return 2;
+		case ST_RAW: memcpy(out, g, raw_size(t)); return (int)(raw_size(t) / 4);
 		default: die("objc: cannot pass struct %s from 32-bit code", t);
 		}
 	}
@@ -392,8 +447,14 @@ static void ret_h2g(const char *t, const void *v, struct hres *r, g32 sret)
 			r->rax = sret;
 			return;
 		case ST_PAIR_F: f[0] = (float)d[0]; f[1] = (float)d[1]; memcpy(&r->rax, f, 8); return;
-		case ST_PAIR_U: { const uint64_t *u = v; r->rax = (uint32_t)u[0] | (uint64_t)(uint32_t)u[1] << 32; return; }
-		default: die("objc: cannot return struct %s to 32-bit code", t);
+case ST_PAIR_U: { const uint64_t *u = v; r->rax = (uint32_t)u[0] | (uint64_t)(uint32_t)u[1] << 32; return; }
+case ST_RAW:
+	if (raw_size(t) <= 8) { r->rax = 0; memcpy(&r->rax, v, raw_size(t)); return; }	// eax:edx
+	if (!sret) die("objc: struct %s return without a struct pointer", t);
+	memcpy(G2H(sret), v, raw_size(t));
+	r->rax = sret;
+	return;
+default: die("objc: cannot return struct %s to 32-bit code", t);
 		}
 	}
 	default: die("objc: cannot return type %s to 32-bit code", t);
@@ -572,11 +633,16 @@ enum { K_NORMAL, K_STRET, K_FPRET, K_SUPER, K_SUPER_STRET };
 
 // Old programs drew from background threads (Celestia's loader updates its
 // splash window); AppKit now crashes on that. Messages from another thread
-// that draw or change a window or view run on the main thread instead.
+// that draw or change a window or view run on the main thread instead, and
+// so do the NSOpenGLContext messages that touch its view (DXHR renders on
+// its own thread and sends update from there; see call_host for update).
 static int ui_on_main(id target, const char *sel)
 {
 	if ([NSThread isMainThread] || object_isClass(target)) return 0;
+	if ([target isKindOfClass:[NSOpenGLContext class]])
+		return !strcmp(sel, "update") || !strcmp(sel, "setView:") || !strcmp(sel, "clearDrawable");
 	if (![target isKindOfClass:[NSView class]] && ![target isKindOfClass:[NSWindow class]]) return 0;
+	if ([target isKindOfClass:[NSWindow class]] && !strncmp(sel, "init", 4)) return 1;	// AppKit makes windows on the main thread only
 	static const char *const pre[] = { "display", "set", "order", "make", "close", "start", "stop",
 					   "increment", "scroll", "lockFocus", "unlockFocus", "center", NULL };
 	for (int i = 0; pre[i]; i++)
@@ -682,6 +748,10 @@ static void ui_lock(id lock)
 static void call_host(id target, Class super_cls, SEL hsel, const char *selname,
 		      const uint32_t *ga, struct hres *r, g32 sret)
 {
+	if (!strcmp(selname, "set") && [target isKindOfClass:[NSCursor class]] && !super_cls) {
+		extern int mac32_carbon_set_cursor(NSCursor *);
+		if (mac32_carbon_set_cursor(target)) return;
+	}
 	if (!strcmp(selname, "makeCurrentContext") && [target isKindOfClass:[NSOpenGLContext class]]) {
 		[(NSOpenGLContext *)target makeCurrentContext];
 		gl_note_context(CGLGetCurrentContext());
@@ -772,6 +842,19 @@ static void call_host(id target, Class super_cls, SEL hsel, const char *selname,
 		if (!had && NSApp) [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
 		return;
 	}
+// -[NSOpenGLContext update] from a render thread: the main thread may be
+// waiting for that thread, so the update runs later on the main thread,
+// with the context locked against the thread's drawing
+if (!strcmp(selname, "update") && ![NSThread isMainThread] && [target isKindOfClass:[NSOpenGLContext class]]) {
+	NSOpenGLContext *context = [target retain];
+	dispatch_async(dispatch_get_main_queue(), ^{
+		CGLLockContext(context.CGLContextObj);
+		[context update];
+		CGLUnlockContext(context.CGLContextObj);
+		[context release];
+	});
+	return;
+}
 	if (ui_on_main(target, selname)) {
 		// the drawing may be OpenGL done with this thread's context (the
 		// caller waits meanwhile, so the context is used by one thread)
@@ -1086,6 +1169,34 @@ static int bitmap_rep(id target, const char *sel, const uint32_t *ga, struct hre
 	return 0;
 }
 
+// counted object lists (arrayWithObjects:count:, dictionaryWithObjects:forKeys:count:
+// ...): const id * is an input array of guest objects, not an id * out-parameter
+static int counted_objects(id target, const char *sel, const uint32_t *ga, struct hres *r)
+{
+	static const char *const lists[] = { "arrayWithObjects:count:", "initWithObjects:count:", "setWithObjects:count:",
+					     "orderedSetWithObjects:count:", NULL };
+	static const char *const maps[] = { "dictionaryWithObjects:forKeys:count:", "initWithObjects:forKeys:count:", NULL };
+	int list = 0, map = 0;
+	while (lists[list] && strcmp(lists[list], sel)) list++;
+	while (maps[map] && strcmp(maps[map], sel)) map++;
+	if (!lists[list] && !maps[map]) return 0;
+	SEL hsel = sel_registerName(sel);
+	uint32_t n = lists[list] ? ga[1] : ga[2];
+	if (n > 1u << 20) n = 0;
+	__unsafe_unretained id *objects = calloc(n ? n : 1, sizeof(id)), *keys = calloc(n ? n : 1, sizeof(id));
+	for (uint32_t i = 0; i < n; i++) {
+		objects[i] = ga[0] ? objc_unwrap(U32(ga[0] + 4 * i)) : nil;
+		if (!lists[list]) keys[i] = ga[1] ? objc_unwrap(U32(ga[1] + 4 * i)) : nil;
+	}
+	id out = lists[list]
+		? ((id (*)(id, SEL, const id *, NSUInteger))objc_msgSend)(target, hsel, objects, n)
+		: ((id (*)(id, SEL, const id *, const id *, NSUInteger))objc_msgSend)(target, hsel, objects, keys, n);
+	free(objects);
+	free(keys);
+	r->rax = objc_wrap(out);
+	return 1;
+}
+
 // nil-terminated object lists (arrayWithObjects:, dictionaryWithObjectsAndKeys:
 // ...): NSInvocation cannot carry varargs, so build them from the guest list
 static int variadic_objects(id target, const char *sel, const uint32_t *ga, struct hres *r)
@@ -1110,6 +1221,22 @@ static int variadic_objects(id target, const char *sel, const uint32_t *ga, stru
 	}
 	r->rax = objc_wrap(out);
 	return 1;
+}
+
+// Programs keep the NSScreen they found (Deus Ex: Human Revolution caches
+// one to scale the mouse position). When the display mode changes, AppKit
+// makes new screen objects and frees the old ones, and the program would then
+// send to a freed object; on the Macs these games were made for the old ones
+// stayed. Every screen the program has been shown is kept alive.
+static void keep_screens(void)
+{
+	static NSMutableSet *kept;
+	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+	NSArray *now = [NSScreen screens];
+	pthread_mutex_lock(&lock);
+	if (!kept) kept = [NSMutableSet new];
+	[kept addObjectsFromArray:now];
+	pthread_mutex_unlock(&lock);
 }
 
 static void msgsend(uint32_t *a, struct hres *r, int kind)
@@ -1200,6 +1327,7 @@ static void msgsend(uint32_t *a, struct hres *r, int kind)
 	}
 	if (!strcmp(sel, "countByEnumeratingWithState:objects:count:")) { fast_enum(target, ga, r); return; }
 	if (variadic_objects(target, sel, ga, r)) return;
+	if (counted_objects(target, sel, ga, r)) return;
 	if (tracking_rect(target, sel, ga, r)) return;
 	if ([target isKindOfClass:[NSBitmapImageRep class]] && bitmap_rep(target, sel, ga, r)) return;
 	if ((target == (id)[NSGraphicsContext class] || [target isKindOfClass:[NSGraphicsContext class]]) &&
@@ -1215,6 +1343,7 @@ static void msgsend(uint32_t *a, struct hres *r, int kind)
 	}
 	// no autorelease pool here: returned objects belong to the guest's own pools
 	call_host(target, super_cls, sel_registerName(sel), sel, ga, r, sret);
+	if (target == (id)[NSScreen class]) keep_screens();
 }
 
 static void t_msgSend(uint32_t *a, struct hres *r) { msgsend(a, r, K_NORMAL); }
@@ -1273,6 +1402,7 @@ static int arg_h2g(const char *t, NSInvocation *inv, NSUInteger i, uint32_t *g, 
 		case ST_RECT: for (int k = 0; k < 4; k++) f[k] = (float)d[k]; memcpy(g, f, 16); return 4;
 		case ST_PAIR_F: f[0] = (float)d[0]; f[1] = (float)d[1]; memcpy(g, f, 8); return 2;
 		case ST_PAIR_U: { const uint64_t *u = (const uint64_t *)b; g[0] = (uint32_t)u[0]; g[1] = (uint32_t)u[1]; return 2; }
+		case ST_RAW: memcpy(g, b, raw_size(t)); return (int)(raw_size(t) / 4);
 		default: die("objc: cannot pass struct %s to 32-bit code", t);
 		}
 	}
@@ -1320,6 +1450,7 @@ static void forward_to_guest(id self, SEL _cmd, NSInvocation *inv)
 	int k = 0;
 	g32 sret = 0;
 	if (struct_kind(rt) == ST_RECT) { sret = gcalloc(1, 16); v[k++] = sret; }
+	else if (struct_kind(rt) == ST_RAW && raw_size(rt) > 8) { sret = gcalloc(1, (uint32_t)raw_size(rt)); v[k++] = sret; }
 	v[k++] = classmethod ? gc->cls : objc_wrap(self);
 	v[k++] = canon_sel(sel, 0);
 	uint32_t cgf = cgfloat_mask(sel);
@@ -1349,6 +1480,10 @@ static void forward_to_guest(id self, SEL _cmd, NSInvocation *inv)
 		case ST_RECT: memcpy(f, G2H(sret), 16); for (int i = 0; i < 4; i++) d[i] = f[i]; gfree(sret); break;
 		case ST_PAIR_F: memcpy(f, &rax, 8); d[0] = f[0]; d[1] = f[1]; break;
 		case ST_PAIR_U: ((uint64_t *)out)[0] = (uint32_t)rax; ((uint64_t *)out)[1] = (uint32_t)(rax >> 32); break;
+		case ST_RAW:
+			if (sret) { memcpy(out, G2H(sret), raw_size(rt)); gfree(sret); }
+			else memcpy(out, &rax, raw_size(rt));
+			break;
 		default: die("objc: cannot return struct %s from 32-bit code", rt);
 		}
 		break;
@@ -1668,6 +1803,7 @@ void set_guest_bundle(const char *path)
 	method_setImplementation(class_getClassMethod([NSBundle class], @selector(mainBundle)), (IMP)main_bundle_imp);
 	LOG("main bundle is now %s\n", path);
 }
+Boolean guest_has_bundle(void) { return guest_bundle != nil; }
 void *guest_main_cfbundle(void)
 {
 	if (!guest_bundle) return (void *)CFBundleGetMainBundle();
@@ -1677,16 +1813,6 @@ void *guest_main_cfbundle(void)
 }
 
 // Asked about itself, a program gets its own bundle, not mac32's.
-OSStatus w_GetProcessBundleLocation(const ProcessSerialNumber *psn, FSRef *location)
-{
-	pid_t pid;
-	if (guest_bundle && psn && location &&
-	    ((!psn->highLongOfPSN && psn->lowLongOfPSN == kCurrentProcess) ||
-	     (GetProcessPID(psn, &pid) == noErr && pid == getpid())))
-		return CFURLGetFSRef((__bridge CFURLRef)guest_bundle.bundleURL, location) ? noErr : fnfErr;
-	return GetProcessBundleLocation(psn, location);
-}
-
 // ---- system data constants the guest imports by name ----------------------------
 // NSFontAttributeName, kCFAllocatorSystemDefault, ...: a host global holding an
 // object. The guest gets a 4-byte cell with a handle to that object. Values
@@ -2008,6 +2134,31 @@ static void t_dispatch_sync(uint32_t *args, struct hres *r)
 	g32 b = A(1);
 	dispatch_sync(host_queue(A(0)), ^{ gcall(U32(b + 12), 1, b); });
 }
+// The function-pointer forms, groups and semaphores. (From the DiRT 3
+// launcher by PipeKnight.)
+static void t_dispatch_async_f(uint32_t *args, struct hres *r)
+{
+	(void)r;
+	g32 context = A(1), function = A(2);
+	dispatch_async(host_queue(A(0)), ^{ gcall(function, 1, context); });
+}
+static void t_dispatch_sync_f(uint32_t *args, struct hres *r)
+{
+	(void)r;
+	g32 context = A(1), function = A(2);
+	dispatch_sync(host_queue(A(0)), ^{ gcall(function, 1, context); });
+}
+static void t_dispatch_group_async(uint32_t *args, struct hres *r)
+{
+	(void)r;
+	dispatch_group_t group = hobj_unwrap(A(0));
+	g32 b = block_copy(A(2));
+	dispatch_group_async(group, host_queue(A(1)), ^{ gcall(U32(b + 12), 1, b); block_release(b); });
+}
+// (the dispatch_object_t argument is a union the generic caller cannot pass)
+static dispatch_semaphore_t w_dispatch_semaphore_create(int32_t value) { return dispatch_semaphore_create(value); }
+static void w_dispatch_release(void *object) { dispatch_release((dispatch_object_t)object); }
+static void w_dispatch_retain(void *object) { dispatch_retain((dispatch_object_t)object); }
 static void t_dispatch_get_main_queue(uint32_t *args, struct hres *r) { (void)args; RET(main_q); }
 
 // ---- AppKit / Foundation constants ------------------------------------------------
@@ -2030,13 +2181,26 @@ static void init_zero16(g32 a) { memset(G2H(a), 0, 16); }
 static void t_sel_registerName(uint32_t *args, struct hres *r) { pthread_mutex_lock(&lk); RET(canon_sel(G2H(A(0)), 0)); pthread_mutex_unlock(&lk); }
 static void t_sel_getName(uint32_t *args, struct hres *r) { RET(A(0)); }
 
+// The program's own uncaught-exception handler is kept for
+// NSGetUncaughtExceptionHandler but not installed: mac32's handler below
+// stays, to report where an exception came from. (Crash reporters such as
+// PLCrashReporter set one at start-up.)
+static g32 guest_uncaught;
+static void w_NSSetUncaughtExceptionHandler(g32 handler) { guest_uncaught = handler; }
+static g32 w_NSGetUncaughtExceptionHandler(void) { return guest_uncaught; }
+
 static struct hfn objc_fns[] = {
+	G("_NSSetUncaughtExceptionHandler", w_NSSetUncaughtExceptionHandler, "v:u"),
+	G("_NSGetUncaughtExceptionHandler", w_NSGetUncaughtExceptionHandler, "u:"),
 	R("_NSApplicationMain", t_NSApplicationMain),
 	R("_objc_msgSend", t_msgSend), R("_objc_msgSend_stret", t_msgSend_stret),
 	R("_objc_msgSend_fpret", t_msgSend_fpret), R("_objc_msgSendSuper", t_msgSendSuper),
 	R("_objc_msgSendSuper_stret", t_msgSendSuper_stret),
 	R("_objc_enumerationMutation", t_enum_mutation),
 	R("_objc_setProperty", t_objc_setProperty), R("_objc_getProperty", t_objc_getProperty),
+	// (mac32 has made NSApp by the time the program runs, so this only confirms it)
+	G("_NSApplicationLoad", NSApplicationLoad, "b:"), G("_NSBeep", NSBeep, "v:"),
+	G("_NSTemporaryDirectory", NSTemporaryDirectory, "o:"),
 	R("_NSClassFromString", t_NSClassFromString), R("_NSRunAlertPanel", t_NSRunAlertPanel), R("_NSLog", t_NSLog),
 	D("_NSApp", 4, init_nsapp), D("_NSDefaultRunLoopMode", 4, init_runloopmode),
 	D("___CFConstantStringClassReference", 32, init_cfconst),
@@ -2055,6 +2219,17 @@ static struct hfn objc_fns[] = {
 	R("__Block_copy", t_Block_copy), R("__Block_release", t_Block_release),
 	D("__dispatch_main_q", 128, init_main_q), R("_dispatch_get_main_queue", t_dispatch_get_main_queue),
 	R("_dispatch_async", t_dispatch_async), R("_dispatch_sync", t_dispatch_sync),
+	R("_dispatch_async_f", t_dispatch_async_f), R("_dispatch_sync_f", t_dispatch_sync_f),
+	G("_dispatch_get_global_queue", dispatch_get_global_queue, "o:iu"),
+	G("_dispatch_queue_create", dispatch_queue_create, "o:po"),
+	G("_dispatch_group_create", dispatch_group_create, "o:"),
+	R("_dispatch_group_async", t_dispatch_group_async),
+	G("_dispatch_group_wait", dispatch_group_wait, "i:ol"),
+	G("_dispatch_semaphore_create", w_dispatch_semaphore_create, "o:i"),
+	G("_dispatch_semaphore_wait", dispatch_semaphore_wait, "i:ol"),
+	G("_dispatch_semaphore_signal", dispatch_semaphore_signal, "i:o"),
+	G("_dispatch_time", dispatch_time, "l:ll"),
+	G("_dispatch_release", w_dispatch_release, "v:o"), G("_dispatch_retain", w_dispatch_retain, "v:o"),
 	NSC(NSApplicationDidBecomeActiveNotification), NSC(NSApplicationDidHideNotification),
 	NSC(NSApplicationDidUnhideNotification), NSC(NSApplicationWillUnhideNotification), NSC(NSBackingPropertyOldScaleFactorKey),
 	NSC(NSCurrentLocaleDidChangeNotification), NSC(NSDeviceRGBColorSpace),

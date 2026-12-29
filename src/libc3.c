@@ -401,6 +401,116 @@ static void t_localeconv_l(uint32_t *args, struct hres *r)
 	RET(lconv_to_guest(localeconv_l(mac32_locale_in(A(0)))));
 }
 
+// ---- math class tests, wide stdio, locale variants (Deus Ex: HR) ---------------
+static int w_isnand(double d) { return isnan(d); }
+static int w_isinfd(double d) { return isinf(d); }
+static int w_isinff(float f) { return isinf(f); }
+static int w_isfinitef(float f) { return isfinite(f); }
+static float w_frexpf(float x, uint32_t e) { int ee; float v = frexpf(x, &ee); *(int32_t *)G2H(e) = ee; return v; }
+// regcomp is not bridged, so no regex_t of the program holds host memory
+static void t_regfree(uint32_t *args, struct hres *r) { (void)args; (void)r; }
+static void t_getprogname(uint32_t *args, struct hres *r) { (void)args; RET(g_progname); }
+// struct timeb (i386): time_t time, unsigned short millitm, short timezone, short dstflag
+static void t_ftime(uint32_t *args, struct hres *r)
+{
+	struct timeval tv;
+	struct timezone tz;
+	gettimeofday(&tv, &tz);
+	uint8_t *p = G2H(A(0));
+	*(int32_t *)p = (int32_t)tv.tv_sec;
+	*(uint16_t *)(p + 4) = (uint16_t)(tv.tv_usec / 1000);
+	*(int16_t *)(p + 6) = (int16_t)tz.tz_minuteswest;
+	*(int16_t *)(p + 8) = (int16_t)tz.tz_dsttime;
+	RET(0);
+}
+static void t_vswscanf(uint32_t *args, struct hres *r)
+{
+	char *in = w2u(G2H(A(0))), *f = w2u(G2H(A(1)));
+	extern int mac32_sscanf(const char *s, const char *fmt, const uint32_t *ap);
+	RET(mac32_sscanf(in, f, G2H(A(2))));
+	free(in); free(f);
+}
+
+// ---- POSIX asynchronous I/O: the host aio calls on a host copy of each aiocb --
+// i386 struct aiocb (48 bytes): fildes 0, offset (off_t) 4, buf 12, nbytes 16,
+// reqprio 20, sigevent 24 (20 bytes), lio_opcode 44. A request is found again
+// by the address of the guest aiocb; aio_return ends it.
+#include <aio.h>
+#include <pthread.h>
+#define AIO_MAX 256
+static struct { g32 g; struct aiocb h; } aios[AIO_MAX];
+static pthread_mutex_t aio_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct aiocb *aio_find(g32 g, int make)
+{
+	struct aiocb *h = NULL;
+	pthread_mutex_lock(&aio_lock);
+	for (int i = 0; i < AIO_MAX && !h; i++) if (aios[i].g == g) h = &aios[i].h;
+	for (int i = 0; i < AIO_MAX && !h && make; i++)
+		if (!aios[i].g) { aios[i].g = g; h = &aios[i].h; }
+	pthread_mutex_unlock(&aio_lock);
+	return h;
+}
+static void aio_end(g32 g)
+{
+	pthread_mutex_lock(&aio_lock);
+	for (int i = 0; i < AIO_MAX; i++) if (aios[i].g == g) aios[i].g = 0;
+	pthread_mutex_unlock(&aio_lock);
+}
+static struct aiocb *aio_from_guest(g32 g)
+{
+	uint8_t *p = G2H(g);
+	struct aiocb *h = aio_find(g, 1);
+	if (!h) { errno = EAGAIN; return NULL; }
+	static int warned;
+	if (*(int32_t *)(p + 24) && !warned++) LOG("aio: completion notification is not bridged; the program must poll\n");
+	memset(h, 0, sizeof *h);
+	h->aio_fildes = *(int32_t *)p;
+	memcpy(&h->aio_offset, p + 4, 8);
+	h->aio_buf = G2H(*(g32 *)(p + 12));
+	h->aio_nbytes = *(uint32_t *)(p + 16);
+	h->aio_reqprio = *(int32_t *)(p + 20);
+	h->aio_lio_opcode = *(int32_t *)(p + 44);
+	h->aio_sigevent.sigev_notify = SIGEV_NONE;
+	return h;
+}
+static int aio_start(g32 g, int (*op)(struct aiocb *))
+{
+	struct aiocb *h = aio_from_guest(g);
+	if (!h) return -1;
+	int rc = op(h);
+	if (rc) aio_end(g);
+	return rc;
+}
+static void t_aio_read(uint32_t *args, struct hres *r) { RET(aio_start(A(0), aio_read)); }
+static void t_aio_write(uint32_t *args, struct hres *r) { RET(aio_start(A(0), aio_write)); }
+static void t_aio_error(uint32_t *args, struct hres *r)
+{
+	struct aiocb *h = aio_find(A(0), 0);
+	if (!h) { errno = EINVAL; RET(-1); return; }
+	RET(aio_error(h));
+}
+static void t_aio_return(uint32_t *args, struct hres *r)
+{
+	struct aiocb *h = aio_find(A(0), 0);
+	if (!h) { errno = EINVAL; RET(-1); return; }
+	ssize_t n = aio_return(h);
+	aio_end(A(0));
+	RET((int32_t)n);
+}
+// aio_suspend(list, n, timeout): the i386 timespec is two longs
+static void t_aio_suspend(uint32_t *args, struct hres *r)
+{
+	int n = (int)A(1);
+	const struct aiocb **l = calloc((size_t)(n > 0 ? n : 1), sizeof *l);
+	g32 *gl = G2H(A(0));
+	for (int i = 0; i < n; i++) l[i] = gl[i] ? aio_find(gl[i], 0) : NULL;
+	struct timespec ts, *tp = NULL;
+	if (A(2)) { int32_t *t = G2H(A(2)); ts.tv_sec = t[0]; ts.tv_nsec = t[1]; tp = &ts; }
+	int rc = aio_suspend(l, n, tp);
+	free(l);
+	RET(rc);
+}
+
 // ---- OSAtomic / OSSpinLock (guest pointers are 32-bit, so Ptr ops are 32-bit ops)
 #include <libkern/OSAtomic.h>
 static int32_t a_add32(int32_t v, volatile int32_t *p) { return __sync_add_and_fetch(p, v); }
@@ -587,27 +697,10 @@ static void t_wcstold(uint32_t *args, struct hres *r)
 	r->st0 = (double)v;
 	r->flags |= F_ST0;
 }
-// the guest struct tm is 44 bytes (copy of tm_from_guest in libc.c, which is static)
-static void tm_from_guest(struct tm *t, g32 src)
-{
-	int32_t *g = G2H(src);
-	memset(t, 0, sizeof *t);
-	t->tm_sec = g[0]; t->tm_min = g[1]; t->tm_hour = g[2]; t->tm_mday = g[3];
-	t->tm_mon = g[4]; t->tm_year = g[5]; t->tm_wday = g[6]; t->tm_yday = g[7];
-	t->tm_isdst = g[8]; t->tm_gmtoff = g[9];
-	if (g[10]) t->tm_zone = G2H((g32)g[10]);	// %Z would print nothing without it
-}
 // strftime_l(buf, max, format, tm, locale)
-static void t_strftime_l(uint32_t *args, struct hres *r)
-{
-	struct tm tm;
-	tm_from_guest(&tm, A(3));
-	RET(strftime_l(G2H(A(0)), A(1), G2H(A(2)), &tm, mac32_locale_in(A(4))));
-}
 // sscanf_l(str, locale, format, ...): the scan engine has no locale, so the
 // locale is dropped; the varargs start at args[3]
 extern int mac32_sscanf(const char *s, const char *fmt, const uint32_t *ap);	// libc2.c
-static void t_sscanf_l(uint32_t *args, struct hres *r) { RET(mac32_sscanf(G2H(A(0)), G2H(A(2)), &args[3])); }
 static float w_strtof(const char *s, uint32_t endp)
 {
 	char *e;
@@ -737,7 +830,26 @@ static void audio_off(void)
 }
 static void t_audio_err(uint32_t *args, struct hres *r) { (void)args; audio_off(); RET(0x77686174); }	// 'what'
 static void t_noop0(uint32_t *args, struct hres *r) { (void)args; RET(0); }
-static void t_event_timeout(uint32_t *args, struct hres *r) { (void)args; RET(-9875); }	// eventLoopTimedOutErr
+// ReceiveNextEvent(count, types, timeout, pull, *event): no event is handed
+// back. On the main thread, waiting takes the next Cocoa event and dispatches
+// it, and its mouse and key events reach the program's Carbon handlers
+// (src/carbon_windows.m), as 32-bit AppKit delivered them. Waiting also runs
+// the run loop, as it does on a Mac: a program that waits this way for its
+// timers, streams and sockets would otherwise wait for ever.
+static void t_ReceiveNextEvent(uint32_t *args, struct hres *r)
+{
+	double timeout;
+	memcpy(&timeout, args + 2, sizeof timeout);
+	// kEventDurationForever (-1): come back now and then; the caller asks again
+	if (timeout < 0 || timeout > 0.25) timeout = 0.25;
+	extern int mac32_dispatch_cocoa_event(double timeout);
+	// the main thread takes Cocoa events, which reach the program as Carbon events
+	int got = mac32_dispatch_cocoa_event(timeout);
+	if (got < 0) CFRunLoopRunInMode(kCFRunLoopDefaultMode, timeout, true);
+	else if (!got) CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0, true);
+	if (A(4) && A(5)) *(uint32_t *)G2H(A(5)) = 0;
+	RET(-9875);	// eventLoopTimedOutErr
+}
 
 static struct hfn libc3[] = {
 	G("_socket", socket, "i:iii"), G("_bind", bind, "i:ipu"), G("_connect", connect, "i:ipu"),
@@ -759,7 +871,6 @@ static struct hfn libc3[] = {
 	G("_wcstof", w_wcstof, "f:pp"),
 	R("_getwc", t_getwc), R("_fputwc", t_fputwc), R("_ungetwc", t_ungetwc),
 	G("_wcstoul", w_wcstoul, "u:ppi"), G("_wcstoull", w_wcstoull, "l:ppi"), R("_wcstold", t_wcstold),
-	R("_strftime_l$UNIX2003", t_strftime_l), R("_sscanf_l", t_sscanf_l),
 	R("_swprintf", t_swprintf), R("_vswprintf", t_vswprintf), R("_swscanf", t_swscanf),
 	R("_scandir", t_scandir), R("_alphasort", t_alphasort),
 	R("_scandir$INODE64", t_scandir64), R("_alphasort$INODE64", t_alphasort64),
@@ -818,14 +929,24 @@ static struct hfn libc3[] = {
 	R("_LocalToGlobal", t_noop0), R("_GetDeviceList", t_noop0), R("_GetMainDevice", t_noop0), R("_GetNextDevice", t_noop0),
 	R("_clearerr", t_clearerr), R("_tmpfile", t_tmpfile), R("_tmpnam", t_tmpnam), R("_freopen", t_freopen),
 	G("_clock", w_clock, "u:"), G("_difftime", w_difftime, "d:ii"), G("_finite", w_finite, "i:d"),
-	G("_strcoll", strcoll, "i:pp"), R("_localeconv", t_localeconv), R("_localeconv_l", t_localeconv_l),
+	G("_strcoll", strcoll, "i:pp"), R("_localeconv", t_localeconv),
+	G("___isnand", w_isnand, "i:d"), G("___isinfd", w_isinfd, "i:d"), G("___isinff", w_isinff, "i:f"),
+	G("___isfinitef", w_isfinitef, "i:f"), G("_frexpf", w_frexpf, "f:fp"), G("_nextafterf", nextafterf, "f:ff"),
+	R("_localeconv_l", t_localeconv_l), R("_regfree", t_regfree), R("_getprogname", t_getprogname), R("_ftime", t_ftime),
+	R("_vswscanf", t_vswscanf),
+	G("_strnstr", strnstr, "p:ppu"),
+	R("_aio_read", t_aio_read), R("_aio_write", t_aio_write), R("_aio_error", t_aio_error),
+	R("_aio_return", t_aio_return), R("_aio_suspend", t_aio_suspend),
 	// audio units: src/audio.c; pulling samples out of a unit is not bridged
 	R("_AudioUnitRender", t_audio_err),
+	// Resource Manager lookups by index: a handle from the host would be a
+	// 64-bit address, and programs run by mac32 have their resources in their
+	// bundle, not in a resource fork. No resource is found (a NULL handle).
+	R("_GetIndResource", t_noop0), R("_GetNewMBar", t_noop0), R("_Get1IndResource", t_noop0), R("_ReleaseResource", t_noop0),
 	// Carbon event/window calls: the Cocoa launcher drives events, so report "no events"
-	R("_ReceiveNextEvent", t_event_timeout), R("_GetEventDispatcherTarget", t_noop0),
-	R("_SendEventToEventTarget", t_noop0), R("_ReleaseEvent", t_noop0),
+	R("_ReceiveNextEvent", t_ReceiveNextEvent),
 	R("_ConvertEventRefToEventRecord", t_noop0), R("_AEProcessAppleEvent", t_noop0),
-	R("_ShowWindow", t_noop0), R("_CollapseWindow", t_noop0), R("_SetUserFocusWindow", t_noop0),
+	R("_CollapseWindow", t_noop0), R("_SetUserFocusWindow", t_noop0),
 	R("_InvalWindowRect", t_noop0),
 };
 

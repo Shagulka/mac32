@@ -417,7 +417,8 @@ static void t_condattr_destroy(uint32_t *args, struct hres *r) { (void)args; RET
 
 // ---- threads ---------------------------------------------------------------
 // Guest pthread_t is a pointer to this 16-byte guest record.
-struct gthread { uint64_t host; uint32_t retval; g32 fn; };	// fn: start routine, for logs
+struct gthread { uint64_t host; uint32_t retval; g32 fn; g32 stack_base; uint32_t stack_size; };	// fn: start routine, for logs
+static __thread g32 self_rec;
 static __thread jmp_buf *exit_jb;
 static __thread uint32_t exit_value;
 
@@ -448,6 +449,8 @@ static void *thread_main(void *p)
 	if (s.go) dispatch_semaphore_wait(s.go, DISPATCH_TIME_FOREVER);
 	hthread()->self = s.rec;
 	cpu_thread_init(s.stack);
+	self_rec = s.rec;
+	if (self_rec) { struct gthread *t = G2H(self_rec); cpu_stack_bounds(&t->stack_base, &t->stack_size); }
 	jmp_buf jb;
 	uint64_t tsd = cpu_tsd_get();
 	if (_setjmp(jb)) {		// the guest called pthread_exit
@@ -573,6 +576,28 @@ static void t_self(uint32_t *args, struct hres *r)
 	(void)args;
 	RET(guest_self());
 }
+// pthread_get_stackaddr_np / _stacksize_np: the guest stack (its top, as on a
+// Mac, and its size). The current thread asks its own; a thread mac32 started
+// has the numbers in its record.
+static int stack_of(g32 rec, g32 *base, uint32_t *size)
+{
+	if (rec == self_rec || (rec && rec_host(rec) == pthread_self())) { cpu_stack_bounds(base, size); return *size != 0; }
+	if (!rec) return 0;
+	struct gthread *t = G2H(rec);
+	*base = t->stack_base;
+	*size = t->stack_size;
+	return *size != 0;
+}
+static void t_get_stackaddr(uint32_t *args, struct hres *r)
+{
+	g32 base; uint32_t size;
+	RET(stack_of(A(0), &base, &size) ? base + size : 0);
+}
+static void t_get_stacksize(uint32_t *args, struct hres *r)
+{
+	g32 base; uint32_t size;
+	RET(stack_of(A(0), &base, &size) ? size : 0);
+}
 static void t_equal(uint32_t *args, struct hres *r) { RET(A(0) == A(1) || (A(0) && A(1) && rec_host(A(0)) == rec_host(A(1)))); }	// 0 = "no thread" (NSPR)
 static void t_kill(uint32_t *args, struct hres *r) { RET(pthread_kill(rec_host(A(0)), (int)A(1))); }
 static void t_getschedparam(uint32_t *args, struct hres *r)
@@ -670,12 +695,14 @@ static struct hfn pth[] = {
 	R("_pthread_cond_wait", t_cond_wait), R("_pthread_cond_timedwait", t_cond_timedwait),
 	R("_pthread_condattr_init", t_condattr_init), R("_pthread_condattr_destroy", t_condattr_destroy),
 	R("_pthread_attr_init", t_attr_init), R("_pthread_attr_destroy", t_attr_destroy),
+	R("_pthread_get_stackaddr_np", t_get_stackaddr), R("_pthread_get_stacksize_np", t_get_stacksize),
 	R("_pthread_attr_setstacksize", t_attr_setstacksize), R("_pthread_attr_getstacksize", t_attr_getstacksize),
 	R("_pthread_attr_setdetachstate", t_attr_setdetachstate),
 	R("_pthread_attr_setschedparam", t_attr_noop), R("_pthread_attr_setschedpolicy", t_attr_noop),
 	R("_pthread_attr_setscope", t_attr_noop), R("_pthread_attr_setinheritsched", t_attr_noop),
 	R("_pthread_create", t_create), R("_pthread_create_suspended_np", t_create_suspended),
 	R("_thread_resume", t_thread_resume), R("_thread_policy_set", t_thread_policy_set), R("_pthread_join", t_join), R("_pthread_detach", t_detach),
+	G("_pthread_main_np", pthread_main_np, "i:"),	// the program's main runs on the host main thread
 	R("_pthread_self", t_self), R("_pthread_equal", t_equal), R("_pthread_kill", t_kill),
 	R("_pthread_getschedparam", t_getschedparam), R("_pthread_setschedparam", t_setschedparam),
 	R("_pthread_mach_thread_np", t_mach_thread_np), R("_pthread_setname_np", t_setname_np),

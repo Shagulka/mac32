@@ -1,4 +1,4 @@
-// zlib for the guest. i386 z_stream is 56 bytes (4-byte pointers and uLongs);
+// zlib and bzip2 (decompression) for the guest. i386 z_stream is 56 bytes (4-byte pointers and uLongs);
 // each guest stream gets a host twin, synced before and after every call.
 // Guest zalloc/zfree hooks are ignored: zlib's default allocator is used.
 #include "thunks.h"
@@ -91,7 +91,84 @@ static uint32_t w_crc32(uint32_t c, const Bytef *b, uint32_t n) { return (uint32
 static uint32_t w_adler32(uint32_t c, const Bytef *b, uint32_t n) { return (uint32_t)adler32(c, b, n); }
 static uint32_t w_compressBound(uint32_t n) { return (uint32_t)compressBound(n); }
 
+// ---- bzip2 decompression ----------------------------------------------------------
+// i386 bz_stream (48 bytes): next_in 0, avail_in 4, total_in_lo32 8, total_in_hi32 12,
+// next_out 16, avail_out 20, total_out_lo32 24, total_out_hi32 28, state 32,
+// bzalloc 36, bzfree 40, opaque 44. A host twin as for z_stream; the guest
+// allocator hooks are not used.
+#include <bzlib.h>
+enum { BZ_NEXT_IN = 0, BZ_AVAIL_IN = 4, BZ_TIN_LO = 8, BZ_TIN_HI = 12, BZ_NEXT_OUT = 16, BZ_AVAIL_OUT = 20,
+       BZ_TOUT_LO = 24, BZ_TOUT_HI = 28, BZ_STATE = 32 };
+static struct { g32 g; bz_stream *h; } bz_twins[64];
+static bz_stream *bz_twin(g32 g, int create)
+{
+	pthread_mutex_lock(&lk);
+	bz_stream *h = NULL;
+	for (int i = 0; i < 64 && !h; i++) if (bz_twins[i].g == g && bz_twins[i].h) h = bz_twins[i].h;
+	if (!h && create)
+		for (int i = 0; i < 64; i++)
+			if (!bz_twins[i].h) { h = calloc(1, sizeof *h); bz_twins[i].g = g; bz_twins[i].h = h; break; }
+	pthread_mutex_unlock(&lk);
+	return h;
+}
+static void bz_drop(g32 g)
+{
+	pthread_mutex_lock(&lk);
+	for (int i = 0; i < 64; i++) if (bz_twins[i].g == g && bz_twins[i].h) { free(bz_twins[i].h); bz_twins[i].h = NULL; bz_twins[i].g = 0; }
+	pthread_mutex_unlock(&lk);
+}
+static void bz_to_host(g32 g, bz_stream *h)
+{
+	h->next_in = F(g, BZ_NEXT_IN) ? G2H(F(g, BZ_NEXT_IN)) : NULL;
+	h->avail_in = F(g, BZ_AVAIL_IN);
+	h->next_out = F(g, BZ_NEXT_OUT) ? G2H(F(g, BZ_NEXT_OUT)) : NULL;
+	h->avail_out = F(g, BZ_AVAIL_OUT);
+}
+static void bz_to_guest(g32 g, bz_stream *h)
+{
+	F(g, BZ_NEXT_IN) = h->next_in ? H2G(h->next_in) : 0;
+	F(g, BZ_AVAIL_IN) = h->avail_in;
+	F(g, BZ_TIN_LO) = h->total_in_lo32;
+	F(g, BZ_TIN_HI) = h->total_in_hi32;
+	F(g, BZ_NEXT_OUT) = h->next_out ? H2G(h->next_out) : 0;
+	F(g, BZ_AVAIL_OUT) = h->avail_out;
+	F(g, BZ_TOUT_LO) = h->total_out_lo32;
+	F(g, BZ_TOUT_HI) = h->total_out_hi32;
+	F(g, BZ_STATE) = h->state ? 0x5a5a5a5a : 0;
+}
+static void t_BZ2_bzDecompressInit(uint32_t *args, struct hres *r)
+{
+	bz_stream *h = bz_twin(A(0), 1);
+	if (!h) { RET(BZ_MEM_ERROR); return; }
+	memset(h, 0, sizeof *h);
+	bz_to_host(A(0), h);
+	int rc = BZ2_bzDecompressInit(h, (int)A(1), (int)A(2));
+	bz_to_guest(A(0), h);
+	if (rc != BZ_OK) bz_drop(A(0));
+	RET(rc);
+}
+static void t_BZ2_bzDecompress(uint32_t *args, struct hres *r)
+{
+	bz_stream *h = bz_twin(A(0), 0);
+	if (!h) { RET(BZ_PARAM_ERROR); return; }
+	bz_to_host(A(0), h);
+	int rc = BZ2_bzDecompress(h);
+	bz_to_guest(A(0), h);
+	RET(rc);
+}
+static void t_BZ2_bzDecompressEnd(uint32_t *args, struct hres *r)
+{
+	bz_stream *h = bz_twin(A(0), 0);
+	if (!h) { RET(BZ_PARAM_ERROR); return; }
+	int rc = BZ2_bzDecompressEnd(h);
+	F(A(0), BZ_STATE) = 0;
+	bz_drop(A(0));
+	RET(rc);
+}
+
 static struct hfn z[] = {
+	R("_BZ2_bzDecompressInit", t_BZ2_bzDecompressInit), R("_BZ2_bzDecompress", t_BZ2_bzDecompress),
+	R("_BZ2_bzDecompressEnd", t_BZ2_bzDecompressEnd),
 	R("_deflateInit2_", t_deflateInit2_), R("_deflateInit_", t_deflateInit_),
 	R("_inflateInit_", t_inflateInit_), R("_inflateInit2_", t_inflateInit2_),
 	R("_deflate", t_deflate), R("_inflate", t_inflate),
