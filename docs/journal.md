@@ -187,6 +187,11 @@ inlining made that gap vanish.
   varargs, scandir with guest callbacks.
 - `stat` has an old 96-byte layout and a `$INODE64` one, which is 108 bytes on
   i386, not 144: writing 144 smashed the stack.
+- Signals (`src/signals.c`): the host handler writes to a pipe, and a thread calls the
+  program's handler, since the signal may strike in the middle of a call between the
+  two worlds. `raise` and `kill` to itself run the handler at once. Before this, a
+  program that caught `SIGALRM` ended when its timer went off. macOS blocks signals by
+  thread and the host's threads block none, so what the main thread blocks is held back.
 
 ## C++
 
@@ -517,9 +522,8 @@ does, and the program carries on:
 - Game controllers and force feedback: none
   ([#11](https://github.com/Shagulka/mac32/issues/11))
 - Sound input, `AudioUnitRender`
-- Signals: accepted, never delivered
-  ([#13](https://github.com/Shagulka/mac32/issues/13))
-- Carbon event and window calls: "no events", since Cocoa drives them
+- Handlers for crashes (`SIGSEGV`, `SIGBUS`, `SIGILL`, `SIGFPE`, `SIGTRAP`): kept, not
+  called, since mac32 writes its crash report
 - QuickTime other than MIDI, without Apple's QuickTime 7: image codecs (ScummVM),
   the Tune Toolbox and Note Allocator (SDL_mixer), recording and GWorlds (Valve's `video_quicktime.dylib`)
 - `KeyTranslate`: 0
@@ -543,6 +547,8 @@ does, and the program carries on:
   +rcon_password ...` and send `map` over RCON. `wait` on the command line does not
   advance. `+volume 0` loses to the saved setting, so mute over RCON as well.
   Loading a map can delete the `.HL1` to `.HL3` files in the save folder.
+- Portal opens its command port in single player only after `net_start` in
+  `autoexec.cfg`. `+maxplayers 2` opens it too, but asks for a Steam game server.
 - Some screenshot tools capture windows that are not on screen, so a picture
   does not prove that a window shows. Ask the window server for its on-screen
   list.

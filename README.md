@@ -28,6 +28,7 @@ videos, mouse, keyboard, saves and Steam.
 | Tux Paint 0.9.21 | Partly | Starts and draws its full interface. | Not tested further. |
 | DOSBox 0.74 | Partly | Starts, draws the DOS prompt and starts its sound. | Keyboard not tested. |
 | VLC 1.1.12 | No | Loads all 268 plugins and shows its main window. | Cannot open files yet. |
+| Half-Life 2, Portal (Nov 25 2024 Mac builds), Portal 2 (last Mac build) | `libvstdlib.dylib`, SHA-256 `0305b99d8d3c…` and `23197c1814e2…` | A worker thread waits for its three sources of work one after the other, up to 100 ms, and several jobs in a row wake one worker. | A worker sleeps until any job is added, and each job wakes one. From [32Silicon](https://github.com/JacksonDam/32Silicon) by Jackson Dam. |
 | Counter-Strike: Source (last Mac build) | No | Gets as far as starting the game code. | Valve's last Mac download mixes game code built for an older engine library (`tier0`) with a newer one, so it cannot run on any Mac as downloaded. |
 | Firefox 3.6.28 | No | Starts. | Stops at the first old Carbon call mac32 does not have. |
 
@@ -248,7 +249,8 @@ and the end of its log. To add support for a missing function, see
 - mac32 does not change anti-cheat. Counter-Strike 1.6 has played on VAC-secured
   servers; games that need an in-memory patch (see above) are best kept to
   servers without VAC, since VAC may treat changed game memory as tampering.
-- Signals are not delivered to 32-bit code.
+- Handlers for crashes (`SIGSEGV` and the like) are not called, and a handler cannot
+  leave with `longjmp`. Other signals arrive.
 - Portals can draw with odd graphics ([#5](https://github.com/Shagulka/mac32/issues/5)).
   Other open problems are in the [issues](https://github.com/Shagulka/mac32/issues).
 
@@ -264,9 +266,14 @@ later](COPYING); see [NOTICE](NOTICE).
 - Several fixes, and most of the Half-Life and Portal 2 patches, come from
   [Valve32](https://github.com/vakesz/Valve32-MacOS) by Gabor Pinkova
   (GPL-3.0-or-later).
-- How two threads can share Portal 2's graphics device comes from
+- How two threads can share Portal 2's graphics device, the fix for the Source
+  engine's worker threads and the way signals are delivered come from
   [32Silicon](https://github.com/JacksonDam/32Silicon) by Jackson Dam (MIT); see
   `third_party/README.md`.
+- Carbon windows, menus, alerts and events, the File Manager, CoreFoundation
+  streams and much more come from
+  [Jayson Virissimo's fork](https://github.com/jaysonvirissimo/mac32), made for
+  Deus Ex: Human Revolution. Some of that is from the DiRT 3 launcher below.
 - The fixes for `errno`, older Steam saves and games by Feral come from the
   [DiRT 3 launcher](https://github.com/PipeKnight/dirt3-apple-silicon-launcher)
   by PipeKnight (GPL-3.0), those for `errno` also from
