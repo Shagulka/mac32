@@ -300,8 +300,22 @@ static enum st_kind struct_kind(const char *t)
 	return ST_NONE;
 }
 
+#include "objc_cgfloat.h"
+
+static uint32_t cgfloat_mask(const char *sel)
+{
+	size_t lo = 0, hi = sizeof cgfloat_sels / sizeof cgfloat_sels[0];
+	while (lo < hi) {
+		size_t mid = lo + (hi - lo) / 2;
+		int c = strcmp(sel, cgfloat_sels[mid].sel);
+		if (c == 0) return cgfloat_sels[mid].mask;
+		if (c < 0) hi = mid; else lo = mid + 1;
+	}
+	return 0;
+}
+
 // guest -> host value for one argument; returns guest words consumed
-static int arg_g2h(const char *t, const uint32_t *g, void *out, g32 *outparam)
+static int arg_g2h(const char *t, const uint32_t *g, void *out, g32 *outparam, int cgfloat)
 {
 	t = skipq(t);
 	*outparam = 0;
@@ -316,7 +330,9 @@ static int arg_g2h(const char *t, const uint32_t *g, void *out, g32 *outparam)
 	case 'q': *(int64_t *)out = (int32_t)g[0]; return 1;	// NSInteger was 32-bit
 	case 'Q': *(uint64_t *)out = g[0]; return 1;
 	case 'f': memcpy(out, g, 4); return 1;
-	case 'd': memcpy(out, g, 8); return 2;
+	case 'd':
+		if (cgfloat) { float f; memcpy(&f, g, 4); *(double *)out = (double)f; return 1; }
+		memcpy(out, g, 8); return 2;
 	case '@': case '#': *(id *)out = objc_unwrap(g[0]); return 1;
 	case ':': *(SEL *)out = g[0] ? sel_registerName(G2H(g[0])) : NULL; return 1;
 	case '*': *(char **)out = g[0] ? G2H(g[0]) : NULL; return 1;
@@ -790,10 +806,11 @@ static void call_host(id target, Class super_cls, SEL hsel, const char *selname,
 	g32 outp[16];
 	id outv[16];
 	NSUInteger n = sig.numberOfArguments;
+	uint32_t cgf = cgfloat_mask(selname);
 	for (NSUInteger i = 2; i < n && i < 16; i++) {
 		const char *t = [sig getArgumentTypeAtIndex:i];
 		memset(buf, 0, sizeof buf);
-		ga += arg_g2h(t, ga, buf, &outp[i]);
+		ga += arg_g2h(t, ga, buf, &outp[i], (cgf & (1u << (i - 2))) != 0);
 		if (outp[i]) {			// id * out-parameter
 			outv[i] = nil;
 			id *p = &outv[i];
@@ -1223,7 +1240,7 @@ static void fast_enum(id target, const uint32_t *ga, struct hres *r)
 }
 
 // ---- dispatch: host -> guest (methods of guest classes) ---------------------------
-static int arg_h2g(const char *t, NSInvocation *inv, NSUInteger i, uint32_t *g)
+static int arg_h2g(const char *t, NSInvocation *inv, NSUInteger i, uint32_t *g, int cgfloat)
 {
 	t = skipq(t);
 	uint8_t b[64] = {0};
@@ -1237,7 +1254,9 @@ static int arg_h2g(const char *t, NSInvocation *inv, NSUInteger i, uint32_t *g)
 	case 'i': case 'l': case 'I': case 'L': g[0] = *(uint32_t *)b; return 1;
 	case 'q': case 'Q': g[0] = (uint32_t)*(uint64_t *)b; return 1;
 	case 'f': memcpy(g, b, 4); return 1;
-	case 'd': memcpy(g, b, 8); return 2;
+	case 'd':
+		if (cgfloat) { float f = (float)*(double *)b; memcpy(g, &f, 4); return 1; }
+		memcpy(g, b, 8); return 2;
 	case '@': case '#': g[0] = objc_wrap(*(__unsafe_unretained id *)b); return 1;
 	case ':': { SEL s = *(SEL *)b; g[0] = s ? canon_sel(sel_getName(s), 0) : 0; return 1; }
 	case '*': { char *s = *(char **)b; g[0] = s ? guest_cstr(s) : 0; return 1; }
@@ -1256,6 +1275,8 @@ static int arg_h2g(const char *t, NSInvocation *inv, NSUInteger i, uint32_t *g)
 	}
 }
 
+static NSBundle *guest_bundle;
+
 static void forward_to_guest(id self, SEL _cmd, NSInvocation *inv)
 {
 	(void)_cmd;
@@ -1264,6 +1285,22 @@ static void forward_to_guest(id self, SEL _cmd, NSInvocation *inv)
 	extern int trace_calls;
 	extern int trace_match(const char *);
 	if (trace_calls && trace_match(sel)) fprintf(stderr, "[objc<-host] %s %s\n", object_getClassName(self), sel);
+	// When mac32 is launched with a .app bundle path (either from CLI argv or
+	// Finder "Open With"), AppKit may deliver application:openFile: with the
+	// guest bundle itself; drop it so the guest does not try to open itself as a document.
+	if (!classmethod && guest_bundle && !strcmp(sel, "application:openFile:") && inv.methodSignature.numberOfArguments >= 4) {
+		__unsafe_unretained id path = nil;
+		[inv getArgument:&path atIndex:3];
+		if ([path isKindOfClass:[NSString class]]) {
+			NSString *bp = guest_bundle.bundlePath.stringByStandardizingPath;
+			NSString *p = [(NSString *)path stringByStandardizingPath];
+			if ([p isEqualToString:bp]) {
+				BOOL no = NO;
+				[inv setReturnValue:&no];
+				return;
+			}
+		}
+	}
 	struct gclass *gc = gclass_of_host(classmethod ? (Class)self : object_getClass(self));
 	g32 imp = gc ? find_imp(gc, sel, classmethod, NULL) : 0;
 	if (!imp) {
@@ -1280,8 +1317,9 @@ static void forward_to_guest(id self, SEL _cmd, NSInvocation *inv)
 	if (struct_kind(rt) == ST_RECT) { sret = gcalloc(1, 16); v[k++] = sret; }
 	v[k++] = classmethod ? gc->cls : objc_wrap(self);
 	v[k++] = canon_sel(sel, 0);
+	uint32_t cgf = cgfloat_mask(sel);
 	for (NSUInteger i = 2; i < sig.numberOfArguments && k < 36; i++)
-		k += arg_h2g([sig getArgumentTypeAtIndex:i], inv, i, &v[k]);
+		k += arg_h2g([sig getArgumentTypeAtIndex:i], inv, i, &v[k], (cgf & (1u << (i - 2))) != 0);
 	double st0 = 0;
 	int fp = *rt == 'f' || *rt == 'd';
 	uint64_t rax = gcallv(imp, k, v, fp ? &st0 : NULL);
@@ -1592,8 +1630,26 @@ static void t_NSApplicationMain(uint32_t *args, struct hres *r)
 }
 
 // ---- the guest app's bundle stands in for the main bundle ---------------------------
-static NSBundle *guest_bundle;
+static NSArray<NSString *> *guest_proc_args;
 static id main_bundle_imp(id self, SEL _cmd) { (void)self; (void)_cmd; return guest_bundle; }
+static id proc_args_imp(id self, SEL _cmd) { (void)self; (void)_cmd; return guest_proc_args; }
+void set_guest_process_args(int argc, char **argv)
+{
+	NSMutableArray<NSString *> *arr = [[NSMutableArray alloc] initWithCapacity:(NSUInteger)argc];
+	for (int i = 0; i < argc; i++) {
+		NSString *s = [NSString stringWithUTF8String:argv[i]];
+		if (s) [arr addObject:s];
+	}
+	guest_proc_args = [arr copy];
+	[arr release];
+	Class pi_cls = object_getClass([NSProcessInfo processInfo]);
+	Method m = class_getInstanceMethod(pi_cls, @selector(arguments));
+	if (m) method_setImplementation(m, (IMP)proc_args_imp);
+	if (pi_cls != [NSProcessInfo class]) {
+		Method m2 = class_getInstanceMethod([NSProcessInfo class], @selector(arguments));
+		if (m2) method_setImplementation(m2, (IMP)proc_args_imp);
+	}
+}
 void set_guest_bundle(const char *path)
 {
 	guest_bundle = [[NSBundle bundleWithPath:[NSString stringWithUTF8String:path]] retain];
