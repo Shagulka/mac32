@@ -481,7 +481,9 @@ The README lists what runs. Here is what is particular to each.
   mode doubles the volume of MP2 sound on the way in, and it writes MP2 at half
   volume. That is the program's choice.
 - **VLC 1.1.12**: [#8](https://github.com/Shagulka/mac32/issues/8).
-- **Celestia 1.6.1**: [#7](https://github.com/Shagulka/mac32/issues/7).
+- **Celestia 1.6.1**: runs. AppKit took the program's own path, an argument of
+  mac32, for a document and asked Celestia to open it; that was the error of
+  [#7](https://github.com/Shagulka/mac32/issues/7). mac32 now hides its own arguments.
 - **Firefox 3.6.28**: [#9](https://github.com/Shagulka/mac32/issues/9).
 - **Transmission 1.93** has a 64-bit slice, so it does not need mac32.
 

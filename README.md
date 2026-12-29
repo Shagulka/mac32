@@ -14,22 +14,22 @@ videos, mouse, keyboard, saves and Steam.
 
 ## What runs
 
-| App | Status |
-|---|---|
-| The Walking Dead (Season 1, Steam) & Telltale Tool games | Plays cleanly at locked 60 base / 120 FG FPS on Apple Silicon. Universal Telltale Tool engine patch adds MetalFX/AA/FG/3D-Only/Render Scale/Full Screen/FPS/HUD straight into Graphics Settings, fixes blocky Mac PCF shadows, batches foliage micro-draws, fixes WASD & non-Latin layouts, and skips startup logos & dead telemetry pings. |
-| Portal 2 (Steam) | Plays start to finish. Survives long sessions and quits cleanly. |
-| Half-Life (25th anniversary build) | Menu, New Game and maps work. |
-| Portal, Half-Life 2 (Nov 2024 Mac builds) | Menus and maps load. Valve's build cannot make fonts; mac32 patches that in memory (see [Game patches](#game-patches)). Sound and a full playthrough not tested. |
-| Counter-Strike 1.6 | Plays online on official VAC-secured servers, and on servers you host yourself. Some menu background tiles draw as black stripes. |
-| Counter-Strike: Source (last Mac build) | Does not run. Valve's last Mac download is inconsistent: its game code was built against an older engine library (`tier0`) than the one it ships with, so it cannot run on any Mac as downloaded. mac32 gets it as far as starting the game code (a launcher patch, Half-Life 2's borrowed `hl2_osx`, older Steam interfaces). |
-| MPEG Streamclip 1.9.3 beta 8 | Opens, plays, trims and converts MOV, MP4, DV and MPEG-1 files. Needs [Apple's QuickTime 7](#quicktime-7). MPEG-2 video does not play. The longest test so far is a ten-minute export. |
-| ScummVM 1.1.1 | Runs games: Beneath a Steel Sky plays its intro. |
-| Tux Paint 0.9.21 | Starts and draws its full interface. |
-| DOSBox 0.74 | Starts, draws the DOS prompt and starts its sound. Keyboard not tested yet. |
-| Celestia 1.6.1 | Loads its data and opens its window, then reports an error it has not shown yet. |
-| OpenTTD 1.1.5 | Runs and draws the game. Sound not tested yet; `-s null -m null` turns it off. |
-| VLC 1.1.12 | Loads all 268 plugins and shows its main window; cannot open files yet. |
-| Firefox 3.6.28 | Starts, then stops at the first old Carbon call mac32 does not have. |
+| App | Runs | What works | Limits |
+|---|---|---|---|
+| Portal 2 (Steam) | Yes | Plays start to finish: graphics, sound, videos, saves and Steam. | Portals can draw with odd graphics. |
+| Half-Life (25th anniversary build) | Yes | Menu, New Game and maps. | None known. |
+| Counter-Strike 1.6 | Yes | Plays online on official VAC-secured servers and on servers you host yourself. | Some menu background tiles draw as black stripes. |
+| The Walking Dead: Season 1 (Steam) and other Telltale games | Yes | Plays at 60 fps, or 120 with generated frames. Adds [Metal graphics settings](#metal-presenter-metalfx--frame-generation) to the game's menu. | Tested only by the author of this support. |
+| Celestia 1.6.1 | Yes | Loads its data and draws space. | None known. |
+| Portal, Half-Life 2 (Nov 2024 Mac builds) | Partly | Menus and maps. Valve's build cannot make fonts, so mac32 [patches that in memory](#game-patches). | Sound and a full playthrough not tested. |
+| MPEG Streamclip 1.9.3 beta 8 | Partly | Opens, plays, trims and converts MOV, MP4, DV and MPEG-1 files. Needs [Apple's QuickTime 7](#quicktime-7). | MPEG-2 video does not play. Longest export tested: ten minutes. |
+| ScummVM 1.1.1 | Partly | Runs games: Beneath a Steel Sky plays its intro. | Not tested past the intro. |
+| OpenTTD 1.1.5 | Partly | Runs and draws the game. | Sound not tested; `-s null -m null` turns it off. |
+| Tux Paint 0.9.21 | Partly | Starts and draws its full interface. | Not tested further. |
+| DOSBox 0.74 | Partly | Starts, draws the DOS prompt and starts its sound. | Keyboard not tested. |
+| VLC 1.1.12 | No | Loads all 268 plugins and shows its main window. | Cannot open files yet. |
+| Counter-Strike: Source (last Mac build) | No | Gets as far as starting the game code. | Valve's last Mac download mixes game code built for an older engine library (`tier0`) with a newer one, so it cannot run on any Mac as downloaded. |
+| Firefox 3.6.28 | No | Starts. | Stops at the first old Carbon call mac32 does not have. |
 
 Support for more apps is on the way. To see whether an app will run, use
 `mac32 check`: it lists the system calls the app needs that mac32 does not
