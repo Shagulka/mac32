@@ -127,6 +127,7 @@ struct hcond {
 	pthread_cond_t c;
 	uint32_t *w;		// the guest object, NULL once destroyed
 	int refs;		// it, and each thread inside pthread_cond_wait
+	uint32_t wakes;		// signals and broadcasts so far
 };
 static struct hcond *guest_cond(g32 g)
 {
@@ -178,6 +179,7 @@ static void g_cond_wake(g32 g, int all)
 {
 	struct hcond *c = guest_cond(g);
 	pthread_mutex_lock(&c->lk);
+	c->wakes++;
 	if (all) pthread_cond_broadcast(&c->c);
 	else pthread_cond_signal(&c->c);
 	pthread_mutex_unlock(&c->lk);
@@ -195,6 +197,54 @@ static void cond_wait_end(void *p)			// also if the thread is cancelled
 	cond_release(cw->c);
 	mutex_lock(cw->m, 0);
 }
+static int sleep_once(struct hcond *c, const struct timespec *until)
+{
+	return until ? pthread_cond_timedwait(&c->c, &c->lk, until) : pthread_cond_wait(&c->c, &c->lk);
+}
+// The main thread also does the window work of other threads while it waits
+// (ui_run in objc.m): the one it waits for may be the one that needs it.
+extern int ui_waiting;
+void ui_serve(void);
+static pthread_mutex_t main_lk = PTHREAD_MUTEX_INITIALIZER;	// taken before a c->lk
+static struct hcond *main_waits;
+void cond_wake_main(void)
+{
+	pthread_mutex_lock(&main_lk);
+	struct hcond *c = main_waits;
+	if (c) {
+		pthread_mutex_lock(&c->lk);
+		pthread_cond_broadcast(&c->c);
+		pthread_mutex_unlock(&c->lk);
+	}
+	pthread_mutex_unlock(&main_lk);
+}
+static struct hcond *set_main_waits(struct hcond *c, struct hcond *to)	// with c->lk held, and a reference to c
+{
+	pthread_mutex_unlock(&c->lk);
+	pthread_mutex_lock(&main_lk);
+	struct hcond *before = main_waits;
+	main_waits = to;
+	pthread_mutex_unlock(&main_lk);
+	pthread_mutex_lock(&c->lk);
+	return before;
+}
+static int main_sleep(struct hcond *c, const struct timespec *until)
+{
+	const uint32_t wakes = c->wakes;
+	struct hcond *before = set_main_waits(c, c);	// (work can wait on a condition itself)
+	int rc = 0;
+	while (c->wakes == wakes && !rc) {
+		if (__atomic_load_n(&ui_waiting, __ATOMIC_SEQ_CST)) {
+			pthread_mutex_unlock(&c->lk);
+			ui_serve();
+			pthread_mutex_lock(&c->lk);
+		} else {
+			rc = sleep_once(c, until);
+		}
+	}
+	set_main_waits(c, before);
+	return rc;
+}
 static int g_cond_sleep(g32 cond, g32 mutex, const struct timespec *until)
 {
 	struct cwait cw = { guest_cond(cond), guest_mutex(mutex) };
@@ -209,7 +259,7 @@ static int g_cond_sleep(g32 cond, g32 mutex, const struct timespec *until)
 		return rc;
 	}
 	pthread_cleanup_push(cond_wait_end, &cw);
-	rc = until ? pthread_cond_timedwait(&c->c, &c->lk, until) : pthread_cond_wait(&c->c, &c->lk);
+	rc = pthread_main_np() ? main_sleep(c, until) : sleep_once(c, until);
 	pthread_cleanup_pop(1);
 	return rc;
 }

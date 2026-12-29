@@ -638,16 +638,18 @@ static void nsapp_adopt(Class target, int explicit)
 
 // Screen calls a worker thread hands to the main thread, which must also serve
 // them while it waits for a lock: the worker may hold that lock (MPEG Streamclip
-// at the end of an export). An old AppKit ran them on the worker itself.
+// at the end of an export), or for a condition (Portal 2: the thread that draws
+// sets up the window while the main one waits for it). An old AppKit ran them on the worker itself.
 struct ui_job { void (^run)(void); dispatch_semaphore_t done; struct ui_job *next; };
 static struct ui_job *ui_jobs;
+int ui_waiting;				// how many there are
 static pthread_mutex_t ui_mutex = PTHREAD_MUTEX_INITIALIZER;
-static void ui_serve(void)
+void ui_serve(void)
 {
 	for (;;) {
 		pthread_mutex_lock(&ui_mutex);
 		struct ui_job *j = ui_jobs;
-		if (j) ui_jobs = j->next;
+		if (j) ui_jobs = j->next, __atomic_sub_fetch(&ui_waiting, 1, __ATOMIC_SEQ_CST);
 		pthread_mutex_unlock(&ui_mutex);
 		if (!j) return;
 		dispatch_semaphore_t done = j->done;	// j is on the worker's stack
@@ -664,7 +666,10 @@ static void ui_run(void (^run)(void))
 	struct ui_job **p = &ui_jobs;
 	while (*p) p = &(*p)->next;
 	*p = &j;
+	__atomic_add_fetch(&ui_waiting, 1, __ATOMIC_SEQ_CST);
 	pthread_mutex_unlock(&ui_mutex);
+	extern void cond_wake_main(void);	// pthread.c
+	cond_wake_main();
 	dispatch_async(dispatch_get_main_queue(), ^{ ui_serve(); });
 	dispatch_semaphore_wait(j.done, DISPATCH_TIME_FOREVER);
 	dispatch_release(j.done);
