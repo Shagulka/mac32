@@ -8,6 +8,8 @@
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 
 
+OSStatus w_GetProcessBundleLocation(const ProcessSerialNumber *psn, FSRef *location);	// objc.m
+
 static struct hfn carbon[] = {
 	G("_AEStreamCreateEvent", AEStreamCreateEvent, "o:uuupiii"),
 	G("_AEStreamWriteKeyDesc", AEStreamWriteKeyDesc, "i:ouupi"),
@@ -66,7 +68,7 @@ static struct hfn carbon[] = {
 	G("_GetMacOSStatusCommentString", GetMacOSStatusCommentString, "S:i"),
 	G("_GetMainEventLoop", GetMainEventLoop, "o:"),
 	G("_GetNextProcess", GetNextProcess, "i:p"),
-	G("_GetProcessBundleLocation", GetProcessBundleLocation, "i:pp"),
+	G("_GetProcessBundleLocation", w_GetProcessBundleLocation, "i:pp"),
 	G("_GetProcessPID", GetProcessPID, "i:pp"),
 	G("_GetThemeMetric", GetThemeMetric, "i:up"),
 	G("_HIThemeDrawFocusRect", HIThemeDrawFocusRect, "i:rBou"),

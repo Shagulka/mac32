@@ -1676,6 +1676,17 @@ void *guest_main_cfbundle(void)
 	return b;
 }
 
+// Asked about itself, a program gets its own bundle, not mac32's.
+OSStatus w_GetProcessBundleLocation(const ProcessSerialNumber *psn, FSRef *location)
+{
+	pid_t pid;
+	if (guest_bundle && psn && location &&
+	    ((!psn->highLongOfPSN && psn->lowLongOfPSN == kCurrentProcess) ||
+	     (GetProcessPID(psn, &pid) == noErr && pid == getpid())))
+		return CFURLGetFSRef((__bridge CFURLRef)guest_bundle.bundleURL, location) ? noErr : fnfErr;
+	return GetProcessBundleLocation(psn, location);
+}
+
 // ---- system data constants the guest imports by name ----------------------------
 // NSFontAttributeName, kCFAllocatorSystemDefault, ...: a host global holding an
 // object. The guest gets a 4-byte cell with a handle to that object. Values
