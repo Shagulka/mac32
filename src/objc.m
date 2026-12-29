@@ -1448,6 +1448,12 @@ static void install(Class cls, Class lookup, struct gmeth *m, int n, int meta)
 		}
 		SEL s = sel_registerName(m[i].sel);
 		Method hm = quiet_method(meta ? object_getClass(lookup) : lookup, s);
+		// NSInvocation cannot carry a C++ std::function by value. Such a method stays
+		// in our table, where the program's own calls find it.
+		if (!hm && strstr(m[i].types, "{function<")) {
+			LOG("objc: -[%s %s] takes a std::function: only the program can call it\n", class_getName(cls), m[i].sel);
+			continue;
+		}
 		const char *t = hm ? method_getTypeEncoding(hm) : host_types(m[i].types);
 		class_replaceMethod(cls, s, fwd_for(t), t);
 	}
