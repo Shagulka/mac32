@@ -1,6 +1,6 @@
 // Sockets, users, wide-char formatting, scandir and other libc pieces the
 // Source engine needs, plus honest failure stubs for subsystems not bridged
-// yet (audio, curl, Carbon windows). See docs/journal.md for what each stub means.
+// yet (audio, Carbon windows). See docs/journal.md for what each stub means.
 #include "thunks.h"
 #include <string.h>
 #include <unistd.h>
@@ -737,7 +737,6 @@ static void audio_off(void)
 }
 static void t_audio_err(uint32_t *args, struct hres *r) { (void)args; audio_off(); RET(0x77686174); }	// 'what'
 static void t_noop0(uint32_t *args, struct hres *r) { (void)args; RET(0); }
-static void t_curl_fail(uint32_t *args, struct hres *r) { (void)args; RET(2); }	// CURLE_FAILED_INIT
 static void t_event_timeout(uint32_t *args, struct hres *r) { (void)args; RET(-9875); }	// eventLoopTimedOutErr
 
 static struct hfn libc3[] = {
@@ -822,9 +821,6 @@ static struct hfn libc3[] = {
 	G("_strcoll", strcoll, "i:pp"), R("_localeconv", t_localeconv), R("_localeconv_l", t_localeconv_l),
 	// audio units: src/audio.c; pulling samples out of a unit is not bridged
 	R("_AudioUnitRender", t_audio_err),
-	// curl (server browser / news): not available yet
-	R("_curl_global_init", t_noop0), R("_curl_easy_init", t_noop0), R("_curl_easy_cleanup", t_noop0),
-	R("_curl_easy_setopt", t_curl_fail), R("_curl_easy_perform", t_curl_fail), R("_curl_easy_getinfo", t_curl_fail),
 	// Carbon event/window calls: the Cocoa launcher drives events, so report "no events"
 	R("_ReceiveNextEvent", t_event_timeout), R("_GetEventDispatcherTarget", t_noop0),
 	R("_SendEventToEventTarget", t_noop0), R("_ReleaseEvent", t_noop0),
