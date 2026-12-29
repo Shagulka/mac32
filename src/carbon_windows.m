@@ -161,6 +161,8 @@ static NSWindow *make_window(WindowClass cls, uint32_t attributes, CGRect conten
 		window = [[Mac32CarbonWindow alloc] initWithContentRect:from_carbon(content) styleMask:style_for(cls, attributes)
 						      backing:NSBackingStoreBuffered defer:NO];
 		window.releasedWhenClosed = NO;
+		// AppKit moves a new window with a title bar clear of the Dock; Carbon put it where it was told
+		[window setFrameOrigin:[window frameRectForContentRect:from_carbon(content)].origin];
 		if (cls == kFloatingWindowClass || cls == kUtilityWindowClass) window.level = NSFloatingWindowLevel;
 	});
 	pthread_mutex_lock(&made_lock);
