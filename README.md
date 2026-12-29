@@ -187,6 +187,9 @@ all off.
 |---|---|---|---|
 | Telltale Tool Engine (The Walking Dead S1/S2, The Wolf Among Us, Tales from the Borderlands, etc.) | Universal (`patches/telltale_engine.c`, dynamic symbol & call-site scan) | Legacy Mac builds suffer from broken `hlsl2glsl` PCF shadows (`vec4(step(..., Depths.x))`), 512x512 shadow maps, heavy unbatched foliage draw calls, 20s startup hangs on dead `ping telltalegames.com`, and no Retina/MetalFX/FG controls. | Dynamically upgrades shadow maps (512→1024, override via `MAC32_SHADOW_SIZE`), fixes PCF GLSL shaders, batches micro-draws (`MAC32_BATCH=1`), hooks 3D-only render scale & UI split, injects 8 Metal/FPS/HUD controls into in-game Graphics Settings, and skips legal/logo intros (`MAC32_SKIP_INTRO=0` to restore). |
 | Half-Life (25th anniversary build) | `valve/dlls/hl.dylib`, SHA-256 `dc1fa6aeb339…`, and `valve/cl_dlls/client.dylib`, SHA-256 `ad30fb6a7eff…` | The libraries mix code compiled with two layouts of the same classes, so parts of the game call the wrong function on each other's objects and maps crash. | Gives every class the newer layout. From [Valve32](https://github.com/vakesz/Valve32-MacOS) by Gabor Pinkova. |
+| Half-Life (25th anniversary build) | `hw.dylib`, SHA-256 `df2a9e439cd6…` | A sentence made of streamed sounds leaves its last file open. The next word is read from that file, into a shared block that is too small, and the engine crashes. | Closes the file and makes the block large enough for every channel. From [Valve32](https://github.com/vakesz/Valve32-MacOS) by Gabor Pinkova. |
+| Half-Life, Counter-Strike 1.6 (25th anniversary build) | `hw.dylib`, as above, and `valve/cl_dlls/gameui.dylib`, SHA-256 `c0366f1be3ee…` | The background layouts say `fit`, but the code only knows `scaled`, so the tiles of the menu and loading screens leave black gaps. | Treats both words the same. From [Valve32](https://github.com/vakesz/Valve32-MacOS) by Gabor Pinkova. |
+| Portal 2 (last Mac build) | `bin/osx32/materialsystem.dylib`, SHA-256 `04a4f0433979…` | The code for a drawing thread is there, but the Mac build never allows it. | Allows it. `mat_queue_mode 0` in the console turns it off. From [Valve32](https://github.com/vakesz/Valve32-MacOS) by Gabor Pinkova. |
 | Half-Life 2, Portal (Nov 25 2024 Mac builds) | `bin/vguimatsurface.dylib`, SHA-256 `6d5d9660de74…` | Font creation was compiled out: `CFontManager::CreateOrFindWin32Font` stores a NULL font and the next lookup crashes. The leftover `COSXFont` class does not match the font interface the rest of the library uses, so no font could ever be made. | Replaces that function with one that makes mac32's own fonts, drawn with CoreText (`src/srcfont.m`), and registers the game's own `.ttf` files. |
 | Counter-Strike: Source (last Mac build) | `bin/launcher.dylib`, SHA-256 `7e48beb8d372…` | `CSDLMgr::CreateHiddenGameWindow` creates the game window only with `-vulkan`, and `-vulkan` needs `shaderapivk`, which the Mac build does not ship. Without it the game stops with "Failed to create SDL window". | Makes it create the window in OpenGL mode too, with the OpenGL flag (two bytes). |
 
@@ -258,6 +261,13 @@ later](COPYING); see [NOTICE](NOTICE).
 - Steam interface descriptions in `third_party/` come from
   [Steamworks.NET](https://github.com/rlabrecque/Steamworks.NET) (MIT); see
   `third_party/README.md`.
+- Several fixes, and most of the Half-Life and Portal 2 patches, come from
+  [Valve32](https://github.com/vakesz/Valve32-MacOS) by Gabor Pinkova
+  (GPL-3.0-or-later).
+- The fixes for `errno`, older Steam saves and games by Feral come from the
+  [DiRT 3 launcher](https://github.com/PipeKnight/dirt3-apple-silicon-launcher)
+  by PipeKnight (GPL-3.0), those for `errno` also from
+  [Jayson Virissimo's fork](https://github.com/jaysonvirissimo/mac32).
 - The guest C++ runtime is built from LLVM libunwind and libc++abi
   (Apache-2.0 with LLVM exception).
 
