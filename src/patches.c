@@ -9,12 +9,14 @@
 // ---- the list: one entry per file in patches/ ----------------------------------
 extern const struct guest_patch patch_source2024_vguimatsurface, patch_css2024_launcher, patch_telltale_engine;
 extern const struct guest_patch patch_halflife_server, patch_halflife_client;
+extern const struct guest_patch patch_goldsrc_streams;
 static const struct guest_patch *const all[] = {
 	&patch_source2024_vguimatsurface,
 	&patch_css2024_launcher,
 	&patch_telltale_engine,
 	&patch_halflife_server,
 	&patch_halflife_client,
+	&patch_goldsrc_streams,
 };
 
 int patch_jump(struct image *img, const char *fn, struct hfn *h)
