@@ -205,13 +205,12 @@ static void t_NSGetArgv(uint32_t *args, struct hres *r) { (void)args; if (!nsarg
 static void t_NSGetEnviron(uint32_t *args, struct hres *r) { (void)args; if (!nsenviron) { nsenviron = gmalloc(4); init_environ(nsenviron); } RET(nsenviron); }
 static void t_NSGetProgname(uint32_t *args, struct hres *r) { (void)args; if (!nsprogname) { nsprogname = gmalloc(4); init_progname(nsprogname); } RET(nsprogname); }
 
-static g32 errno_slot;
 static void t_error(uint32_t *args, struct hres *r)
 {
 	(void)args;
-	if (!errno_slot) errno_slot = gmalloc(4);	// TODO: per thread
-	*(int32_t *)G2H(errno_slot) = errno;
-	RET(errno_slot);
+	int e = errno, *slot = guest_errno_address();
+	*slot = e;
+	RET(H2G(slot));
 }
 
 static void t_stack_chk_fail(uint32_t *args, struct hres *r)

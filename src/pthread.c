@@ -406,6 +406,7 @@ static void *thread_main(void *p)
 		return (void *)(uintptr_t)exit_value;
 	}
 	exit_jb = &jb;
+	errno = 0;	// not an error of the program's
 	uint32_t rv = (uint32_t)gcall(s.fn, 1, s.arg);
 	exit_jb = NULL;
 	return (void *)(uintptr_t)rv;

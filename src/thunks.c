@@ -15,6 +15,7 @@
 #include <string.h>
 #include <stdarg.h>
 #include <pthread.h>
+#include <errno.h>
 #include <os/lock.h>
 #include <stdatomic.h>
 
@@ -418,8 +419,12 @@ void hostcall_dispatch(uint32_t idx, uint32_t *args, struct hres *r)
 	_Static_assert((RECENT_CALLS & (RECENT_CALLS - 1)) == 0, "RECENT_CALLS must be a power of two");
 	t->recent[t->calls++ & (RECENT_CALLS - 1)] = idx;
 	if (__builtin_expect(trace_calls, 0) && trace_match(h->name)) fprintf(stderr, "[call] %s\n", h->name);
+	// The program may have written its errno, and may look at it again without
+	// calling __error(). OpenGL has no use for it.
+	if (t->guest_errno && !h->gl) errno = *t->guest_errno;
 	if (h->gl || glr_armed(t)) gl_call(h, t, args, r);
 	else hfn_call(h, args, r);
+	if (t->guest_errno && !h->gl) *t->guest_errno = errno;	// (asked for during the call: also)
 }
 
 void thunks_init(void)

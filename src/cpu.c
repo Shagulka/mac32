@@ -4,6 +4,7 @@
 #include <string.h>
 #include <stdarg.h>
 #include <pthread.h>
+#include <errno.h>
 #include <signal.h>
 #include <unistd.h>
 #include <sys/mman.h>
@@ -143,6 +144,7 @@ static void free_stack(void *base)
 	if (t) {
 		if (glr_on) glr_thread_end(t);	// the ring goes by the stack's address
 		t->win = 0;
+		t->guest_errno = NULL;		// it was above the stack
 	}
 }
 
@@ -295,6 +297,14 @@ void cpu_thread_init(uint32_t stack_size)
 	hthread()->win = stack_size >= 8 << 20 ? base + stack_size - (8 << 20) : 0;
 }
 
+// This thread's errno as the program sees it. It is in the 64 bytes that
+// cpu_thread_init keeps free above the guest stack, so it lives as long as the
+// stack. hostcall_dispatch keeps it equal to ours from now on.
+int *guest_errno_address(void)
+{
+	return hthread()->guest_errno = G2H(guest_stack_top + 16);
+}
+
 // Where the next guest call's arguments go: well under the current stack
 // pointer if we are already running on a guest stack (inside a host call),
 // else at the top of this thread's guest stack. The gap must cover what
@@ -314,11 +324,17 @@ static inline __attribute__((always_inline)) g32 arg_area(int nargs)
 
 uint64_t gcallv(g32 fn, int nargs, const uint32_t *args, double *st0)
 {
+	struct hthread *t = hthread();
+	// Inside a host call (we are on a guest stack) the program and the host
+	// function share errno: hand it over on the way in and on the way back.
+	// Before the arguments are in place, as they are below our stack pointer.
+	int nested = (uintptr_t)__builtin_frame_address(0) < LOW_END;
+	if (nested && t->guest_errno) *t->guest_errno = errno;
 	g32 esp = arg_area(nargs);
 	if (nargs) memcpy(G2H(esp), args, 4 * (size_t)nargs);
-	struct hthread *t = hthread();
 	int armed = glr_armed(t);
 	uint64_t v = call32(fn, esp, st0);
+	if (nested && t->guest_errno) errno = *t->guest_errno;
 	if (glr_armed(t)) {	// OpenGL calls it made must not wait past the host code we return to
 		glr_flush();
 		if (!armed) glr_disarm(t);

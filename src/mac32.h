@@ -60,9 +60,11 @@ struct hthread {
 	int gl_ctx;				// has had an OpenGL context current
 	g32 win;				// its guest stack's top 8 MB start here; 0: none
 	g32 self;				// the guest's pthread_t for it, once needed
+	int *guest_errno;			// errno as the program sees it; NULL until it calls __error()
 };
 extern uint64_t hthread_off;
 struct hthread *hthread_new(void);
+int *guest_errno_address(void);
 static inline struct hthread *hthread(void)
 {
 	struct hthread *t;
