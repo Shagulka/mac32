@@ -14,6 +14,11 @@ all: $(BIN)
 build/%: %.c ../guest/libSystem.$(STUB) | build
 	$(CC) $(CFLAGS) $< ../guest/libSystem.$(STUB) -o $@
 
+# two copies of one library, for dlclose_atexit
+build/closer_%.dylib: libs/closer.c ../guest/libSystem.$(STUB) | build
+	$(CC) $(CFLAGS) -dynamiclib $< ../guest/libSystem.$(STUB) -o $@
+build/dlclose_atexit: build/closer_a.dylib build/closer_b.dylib
+
 build:
 	mkdir -p build
 

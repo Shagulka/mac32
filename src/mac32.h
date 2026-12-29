@@ -107,6 +107,8 @@ size_t macho_sym_size(struct image *img, g32 addr);
 int macho_is_main(struct image *img);
 const char *macho_path_of(struct image *img);
 const uint8_t *macho_file_bytes(struct image *img, size_t *n);	// its i386 slice	// local symbols too
+struct image *macho_image_at(g32 a);			// the image with this code
+int macho_image_since(struct image *img, uint32_t before);
 uint32_t macho_image_count(void);			// dyld's image list, main program first
 const char *macho_image_name(uint32_t i);
 g32 macho_image_header(uint32_t i);

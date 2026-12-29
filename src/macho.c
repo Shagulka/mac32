@@ -187,6 +187,8 @@ static struct image *image_at(g32 a)
 	return NULL;
 }
 
+struct image *macho_image_at(g32 a) { return image_at(a); }
+
 // _dyld_find_unwind_sections for the guest's libunwind. i386 struct:
 // {mh, dwarf_section, dwarf_section_length, compact_unwind_section, compact_unwind_section_length}
 int macho_find_unwind(g32 addr, g32 out)
@@ -804,6 +806,11 @@ static struct image *image_at_index(uint32_t i)
 	return NULL;
 }
 uint32_t macho_image_count(void) { uint32_t n = 0; for (struct image *m = images; m; m = m->next) n++; return n; }
+int macho_image_since(struct image *img, uint32_t before)	// loaded when the list was already this long
+{
+	for (struct image *m = images; m; m = m->next) if (m == img) return !before; else if (before) before--;
+	return 0;
+}
 const char *macho_image_name(uint32_t i) { struct image *m = image_at_index(i); return m ? m->path : NULL; }
 g32 macho_image_header(uint32_t i)
 {
