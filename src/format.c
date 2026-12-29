@@ -111,7 +111,12 @@ char *gvformat_objc(const char *fmt, const uint32_t *ap, int *len, const char *(
 		}
 		case 'p':	// with its flags and width: "%018p" is a fixed-width field
 			spec[n++] = 'p'; spec[n] = 0;
-			on = snprintf(out, sizeof out, spec, (void *)(uintptr_t)*ap++);
+			on = snprintf(out, sizeof out, spec, (void *)(uintptr_t)*ap);
+			if (on >= (int)sizeof out) {
+				o = malloc((size_t)on + 1);
+				snprintf(o, (size_t)on + 1, spec, (void *)(uintptr_t)*ap);
+			}
+			ap++;
 			break;
 		case '@':
 			if (!obj) { ap++; break; }

@@ -1737,17 +1737,20 @@ const char *describe_obj(g32 g)
 	id o = objc_unwrap(g);
 	return o ? [[o description] UTF8String] : "(null)";
 }
-// %@ in the printf family: a copy per thread, made in a pool of its own
+// %@ in the printf family: a copy per thread, made in a pool of its own. The
+// description of a program's own object may itself print %@, on this thread: the
+// old copy goes only once that is over.
 const char *describe_obj_printf(g32 g)
 {
 	static __thread char *last;
-	free(last);
+	char *now;
 	@autoreleasepool {
 		id o = objc_unwrap(g);
 		const char *d = o ? [[o description] UTF8String] : "(null)";
-		last = strdup(d ? d : "");
+		now = strdup(d ? d : "");
 	}
-	return last;
+	free(last);
+	return last = now;
 }
 static void t_NSLog(uint32_t *args, struct hres *r)
 {
