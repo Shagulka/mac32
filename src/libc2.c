@@ -352,16 +352,6 @@ static void w_memset_pattern8(void *b, const void *pat, uint32_t n) { memset_pat
 static void t_ignore0(uint32_t *args, struct hres *r) { (void)args; RET(0); }
 static void t_debugger(uint32_t *args, struct hres *r) { (void)args; (void)r; fprintf(stderr, "[mac32] guest called Debugger()\n"); }
 
-// signals: record but do not deliver for now
-static void t_sigaction(uint32_t *args, struct hres *r)
-{
-	if (A(2)) memset(G2H(A(2)), 0, 12);	// i386 struct sigaction: handler, mask, flags
-	LOG("guest sigaction(%u) ignored\n", A(0));
-	RET(0);
-}
-static void t_signal(uint32_t *args, struct hres *r) { LOG("guest signal(%u) ignored\n", A(0)); RET(0); }
-static void t_sigprocmask(uint32_t *args, struct hres *r) { if (A(2)) *(uint32_t *)G2H(A(2)) = 0; RET(0); }
-
 // mmap from the guest must land below 4 GB
 static void t_mmap(uint32_t *args, struct hres *r)
 {
@@ -545,8 +535,7 @@ static struct hfn libc2[] = {
 	G("_memset_pattern16", w_memset_pattern16, "v:ppu"), G("_memset_pattern4", w_memset_pattern4, "v:ppu"),
 	G("_memset_pattern8", w_memset_pattern8, "v:ppu"),
 	R("_Debugger", t_debugger),
-	R("_sigaction", t_sigaction), R("_signal", t_signal), R("_sigprocmask", t_sigprocmask),
-	R("_pthread_sigmask", t_sigprocmask), R("_sigaltstack", t_ignore0),
+	R("_sigaltstack", t_ignore0),
 	R("_mmap", t_mmap), G("_munmap", w_munmap, "i:uu"), G("_mprotect", w_mprotect, "i:uui"),
 	R("_getrlimit", t_getrlimit), R("_setrlimit", t_setrlimit),
 	// Mach / launchd: the game uses these for crash reporting and Steam IPC

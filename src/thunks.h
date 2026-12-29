@@ -72,6 +72,7 @@ void thunks_audio_init(void);
 void thunks_sndmgr_init(void);
 void thunks_openal_init(void);
 void thunks_legacy_crypto_init(void);
+void thunks_signals_init(void);
 void thunks_cf_streams_init(void);
 void thunks_carbon_menus_init(void);
 void thunks_carbon_windows_init(void);

@@ -445,6 +445,7 @@ void thunks_init(void)
 	thunks_sndmgr_init();
 	thunks_openal_init();
 	thunks_legacy_crypto_init();
+	thunks_signals_init();
 	thunks_cf_streams_init();
 	thunks_carbon_menus_init();
 	thunks_carbon_windows_init();

@@ -686,8 +686,6 @@ static struct hfn libc[] = {
 	R("___error", t_error),
 	G("_getpid", getpid, "i:"),
 	G("_getuid", getuid, "u:"),
-	G("_raise", raise, "i:i"),
-	G("_kill", kill, "i:ii"),
 	G("_alarm", alarm, "u:u"),
 	G("_usleep", usleep, "i:u"),
 	G("_sleep", sleep, "u:u"),
