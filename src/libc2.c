@@ -184,7 +184,24 @@ static void t_execve(uint32_t *args, struct hres *r)
 	RET(execve(G2H(A(0)), v, e));
 	free(v); free(e);
 }
-static void t_popen(uint32_t *args, struct hres *r) { RET(gfile_new(popen(G2H(A(0)), G2H(A(1))))); }
+static int w_system(const char *cmd)
+{
+	extern int m32_telltale_mode;
+	// Dead legacy telemetry ping blocks scene loads for ~10s per call
+	if (m32_telltale_mode && cmd && strstr(cmd, "ping") && strstr(cmd, "telltalegames.com")) return 256;
+	return system(cmd);
+}
+static void t_popen(uint32_t *args, struct hres *r)
+{
+	extern int m32_telltale_mode;
+	const char *cmd = G2H(A(0));
+	const char *mode = G2H(A(1));
+	if (m32_telltale_mode && cmd && strstr(cmd, "ping") && strstr(cmd, "telltalegames.com")) {
+		RET(gfile_new(popen("false", mode)));
+		return;
+	}
+	RET(gfile_new(popen(cmd, mode)));
+}
 static void t_pclose(uint32_t *args, struct hres *r) { RET(pclose(gfile_host(A(0)))); }
 static int w_wait(uint32_t st) { int s = 0; int rc = wait(&s); if (st) *(int32_t *)G2H(st) = s; return rc; }
 static int w_waitpid(int pid, uint32_t st, int opt) { int s = 0; int rc = waitpid(pid, &s, opt); if (st) *(int32_t *)G2H(st) = s; return rc; }
@@ -456,6 +473,22 @@ static int w_TIAssignIf64(int64_t *p, int64_t v, int64_t cmp)
 	return __atomic_compare_exchange_n(p, &cmp, v, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
 }
 
+static void r_sinf(uint32_t *a, struct hres *r) { float x; memcpy(&x, &a[0], 4); r->st0 = sinf(x); r->flags |= F_ST0; }
+static void r_cosf(uint32_t *a, struct hres *r) { float x; memcpy(&x, &a[0], 4); r->st0 = cosf(x); r->flags |= F_ST0; }
+static void r_sqrtf(uint32_t *a, struct hres *r) { float x; memcpy(&x, &a[0], 4); r->st0 = sqrtf(x); r->flags |= F_ST0; }
+static void r_fabsf(uint32_t *a, struct hres *r) { float x; memcpy(&x, &a[0], 4); r->st0 = fabsf(x); r->flags |= F_ST0; }
+static void r_acosf(uint32_t *a, struct hres *r) { float x; memcpy(&x, &a[0], 4); r->st0 = acosf(x); r->flags |= F_ST0; }
+static void r_asinf(uint32_t *a, struct hres *r) { float x; memcpy(&x, &a[0], 4); r->st0 = asinf(x); r->flags |= F_ST0; }
+static void r_tanf(uint32_t *a, struct hres *r) { float x; memcpy(&x, &a[0], 4); r->st0 = tanf(x); r->flags |= F_ST0; }
+static void r_atanf(uint32_t *a, struct hres *r) { float x; memcpy(&x, &a[0], 4); r->st0 = atanf(x); r->flags |= F_ST0; }
+static void r_atan2f(uint32_t *a, struct hres *r) { float y, x; memcpy(&y, &a[0], 4); memcpy(&x, &a[1], 4); r->st0 = atan2f(y, x); r->flags |= F_ST0; }
+static void r_powf(uint32_t *a, struct hres *r) { float x, y; memcpy(&x, &a[0], 4); memcpy(&y, &a[1], 4); r->st0 = powf(x, y); r->flags |= F_ST0; }
+static void r_pow(uint32_t *a, struct hres *r) { double x, y; memcpy(&x, &a[0], 8); memcpy(&y, &a[2], 8); r->st0 = pow(x, y); r->flags |= F_ST0; }
+static void r_expf(uint32_t *a, struct hres *r) { float x; memcpy(&x, &a[0], 4); r->st0 = expf(x); r->flags |= F_ST0; }
+static void r_logf(uint32_t *a, struct hres *r) { float x; memcpy(&x, &a[0], 4); r->st0 = logf(x); r->flags |= F_ST0; }
+static void r_floorf(uint32_t *a, struct hres *r) { float x; memcpy(&x, &a[0], 4); r->st0 = floorf(x); r->flags |= F_ST0; }
+static void r_ceilf(uint32_t *a, struct hres *r) { float x; memcpy(&x, &a[0], 4); r->st0 = ceilf(x); r->flags |= F_ST0; }
+
 static struct hfn libc2[] = {
 	R("_sscanf", t_sscanf), R("_vsscanf", t_vsscanf), R("_fscanf", t_fscanf),
 	R("_stat", t_stat), R("_lstat", t_lstat), R("_fstat", t_fstat),
@@ -477,7 +510,7 @@ static struct hfn libc2[] = {
 	R("_rewinddir$INODE64", t_rewinddir), R("_closedir$INODE64", t_closedir),
 	G("_fork", fork, "i:"), G("_getppid", getppid, "i:"), G("_setsid", setsid, "i:"),
 	R("_execvp", t_execvp), R("_execv", t_execv), R("_execve", t_execve),
-	G("_system", system, "i:p"), R("_popen", t_popen), R("_pclose", t_pclose),
+	G("_system", w_system, "i:p"), R("_popen", t_popen), R("_pclose", t_pclose),
 	G("_wait", w_wait, "i:p"), G("_waitpid", w_waitpid, "i:ipi"),
 	R("_iconv_open", t_iconv_open), R("_iconv_close", t_iconv_close), R("_iconv", t_iconv),
 	R("_libiconv_open", t_iconv_open), R("_libiconv_close", t_iconv_close), R("_libiconv", t_iconv),
@@ -529,15 +562,15 @@ static struct hfn libc2[] = {
 	// math
 	G("_sin", sin, "d:d"), G("_cos", cos, "d:d"), G("_tan", tan, "d:d"), G("_asin", asin, "d:d"),
 	G("_acos", acos, "d:d"), G("_atan", atan, "d:d"), G("_atan2", atan2, "d:dd"), G("_sqrt", sqrt, "d:d"),
-	G("_pow", pow, "d:dd"), G("_exp", exp, "d:d"), G("_log", log, "d:d"), G("_log10", log10, "d:d"),
+	R("_pow", r_pow), G("_exp", exp, "d:d"), G("_log", log, "d:d"), G("_log10", log10, "d:d"),
 	G("_log2", log2, "d:d"), G("_floor", floor, "d:d"), G("_ceil", ceil, "d:d"), G("_fmod", fmod, "d:dd"),
 	G("_fabs", fabs, "d:d"), G("_round", round, "d:d"), G("_trunc", trunc, "d:d"), G("_hypot", hypot, "d:dd"),
 	G("_exp2", exp2, "d:d"), G("_sinh", sinh, "d:d"), G("_cosh", cosh, "d:d"), G("_tanh", tanh, "d:d"),
 	G("_ldexp", w_ldexp, "d:di"), G("_frexp", w_frexp, "d:dp"), G("_modf", w_modf, "d:dp"),
-	G("_sinf", sinf, "f:f"), G("_cosf", cosf, "f:f"), G("_tanf", tanf, "f:f"), G("_asinf", asinf, "f:f"),
-	G("_acosf", acosf, "f:f"), G("_atanf", atanf, "f:f"), G("_atan2f", atan2f, "f:ff"), G("_sqrtf", sqrtf, "f:f"),
-	G("_powf", powf, "f:ff"), G("_expf", expf, "f:f"), G("_logf", logf, "f:f"), G("_log10f", log10f, "f:f"),
-	G("_floorf", floorf, "f:f"), G("_ceilf", ceilf, "f:f"), G("_fmodf", fmodf, "f:ff"), G("_fabsf", fabsf, "f:f"),
+	R("_sinf", r_sinf), R("_cosf", r_cosf), R("_tanf", r_tanf), R("_asinf", r_asinf),
+	R("_acosf", r_acosf), R("_atanf", r_atanf), R("_atan2f", r_atan2f), R("_sqrtf", r_sqrtf),
+	R("_powf", r_powf), R("_expf", r_expf), R("_logf", r_logf), G("_log10f", log10f, "f:f"),
+	R("_floorf", r_floorf), R("_ceilf", r_ceilf), G("_fmodf", fmodf, "f:ff"), R("_fabsf", r_fabsf),
 	G("_roundf", roundf, "f:f"), G("_modff", w_modff, "f:fp"), G("_exp2f", exp2f, "f:f"), G("_log2f", log2f, "f:f"),
 	G("_sinhf", sinhf, "f:f"), G("_coshf", coshf, "f:f"),
 	G("_lround", lround, "i:d"), G("_lroundf", lroundf, "i:f"), G("_llround", llround, "l:d"),

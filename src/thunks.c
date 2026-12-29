@@ -48,23 +48,41 @@ static void hadd(struct hfn *f)
 	hash[h] = f;
 }
 
+static uint8_t is_batch_ok_name(const char *name)
+{
+	return !strcmp(name, "_glDrawRangeElements") ||
+	       !strcmp(name, "_glUniformMatrix4fv") || !strcmp(name, "_glUniformMatrix4fvARB") ||
+	       !strcmp(name, "_glUniform4fv") || !strcmp(name, "_glUniform4fvARB");
+}
+
 void thunk_register(struct hfn *list, size_t n)
 {
 	for (size_t i = 0; i < n; i++) {
 		if (hfind(list[i].name)) die("duplicate host symbol %s", list[i].name);
 		list[i].gl = !strncmp(list[i].name, "_gl", 3);
+		list[i].batch_ok = list[i].gl ? is_batch_ok_name(list[i].name) : 0;
 		hadd(&list[i]);
 	}
 }
-
-// Same, but an entry that is there already gives way: the Toolbox parts that
-// come in only with Apple's own QuickTime (toolbox.c). Runs before any image loads.
+// Same, but an entry that is there already gives way: GL fast overrides and
+// the Toolbox parts that come in with Apple's own QuickTime (toolbox.c).
 void thunk_override(struct hfn *list, size_t n)
 {
 	for (size_t i = 0; i < n; i++) {
-		struct hfn *f = hfind(list[i].name);
-		if (f) *f = list[i];
-		else hadd(&list[i]);
+		struct hfn *f = &list[i];
+		f->gl = !strncmp(f->name, "_gl", 3);
+		f->batch_ok = f->gl ? is_batch_ok_name(f->name) : 0;
+		struct hfn *old = hfind(f->name);
+		if (old) {
+			old->kind = f->kind;
+			old->fn = f->fn;
+			old->sig = f->sig;
+			old->ctx = f->ctx;
+			old->gl = f->gl;
+			old->batch_ok = f->batch_ok;
+		} else {
+			hadd(f);
+		}
 	}
 }
 
@@ -87,6 +105,12 @@ static g32 bind_entry(struct hfn *f)
 
 g32 host_lookup(const char *name)
 {
+	extern int trace_calls;
+	extern g32 cpu_guest_fast(const char *name);
+	if (!trace_calls) {
+		g32 fast = cpu_guest_fast(name);
+		if (fast) return fast;
+	}
 	os_unfair_lock_lock(&tlock);
 	struct hfn *f = hfind(name);
 	if (!f) {
@@ -317,10 +341,13 @@ void print_recent_calls(void)
 // make it current on one thread and draw from another. Stand in with the
 // context the program last made current. It is retained: a program can still
 // call OpenGL after it lets go of its context (Portal and Half-Life 2 on quit).
+extern void m32_gl_invalidate_state_cache(void);
 static _Atomic(CGLContextObj) gl_last_context;
+static __thread int gl_thread_has_ctx;
 void gl_note_context(void *c)
 {
 	if (c == atomic_load(&gl_last_context)) return;
+	m32_gl_invalidate_state_cache();
 	if (c) CGLRetainContext(c);
 	CGLContextObj old = atomic_exchange(&gl_last_context, (CGLContextObj)c);
 	if (old) CGLReleaseContext(old);
@@ -329,15 +356,30 @@ static void gl_adopt_context(const char *name)
 {
 	static int said;
 	if (!said++) LOG("%s with no current OpenGL context: using the last one made current\n", name);
-	CGLSetCurrentContext(gl_last_context);
+	CGLSetCurrentContext(atomic_load(&gl_last_context));
+	gl_thread_has_ctx = 1;
 }
+
+extern int m32_gl_batch_pending;
+extern int m32_telltale_mode;
+extern void m32_gl_flush_batch(void);
 
 void hostcall_dispatch(uint32_t idx, uint32_t *args, struct hres *r)
 {
 	struct hfn *h = table[idx];
-	if (h->gl && gl_last_context && !CGLGetCurrentContext()) gl_adopt_context(h->name);
-	ring[ring_n++ % RING] = idx;
-	if (trace_calls && trace_match(h->name)) fprintf(stderr, "[call] %s\n", h->name);
+	if (__builtin_expect(h->gl && !(m32_telltale_mode && gl_thread_has_ctx) && atomic_load_explicit(&gl_last_context, memory_order_relaxed), 0)) {
+		if (CGLGetCurrentContext()) {
+			if (m32_telltale_mode) gl_thread_has_ctx = 1;
+		} else {
+			gl_adopt_context(h->name);
+		}
+	}
+	if (__builtin_expect(m32_gl_batch_pending && h->gl && !h->batch_ok, 0)) {
+		m32_gl_flush_batch();
+	}
+	_Static_assert((RING & (RING - 1)) == 0, "RING must be a power of two");
+	ring[ring_n++ & (RING - 1)] = idx;
+	if (__builtin_expect(trace_calls, 0) && trace_match(h->name)) fprintf(stderr, "[call] %s\n", h->name);
 	switch (h->kind) {
 	case 'G': call_generic(h, args, r); break;
 	case 'R': ((rawfn)h->fn)(args, r); break;

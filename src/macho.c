@@ -88,6 +88,39 @@ g32 macho_local_sym(struct image *img, const char *name)
 	return 0;
 }
 
+// substring symbol lookup (for universal engine patches across builds with tweaked C++ mangling)
+g32 macho_local_sym_sub(struct image *img, const char *sub1, const char *sub2)
+{
+	if (!img || !img->syms || !sub1) return 0;
+	for (uint32_t i = 0; i < img->st->nsyms; i++) {
+		struct nlist *s = &img->syms[i];
+		if ((s->n_type & N_STAB) || (s->n_type & N_TYPE) != N_SECT) continue;
+		const char *nm = img->strs + s->n_un.n_strx;
+		if (strstr(nm, sub1) && (!sub2 || strstr(nm, sub2)))
+			return s->n_value + (g32)img->slide;
+	}
+	return 0;
+}
+
+// distance from `addr` to the next symbol in `img` (upper bound on function body size)
+size_t macho_sym_size(struct image *img, g32 addr)
+{
+	if (!img || !img->bya || img->nbya == 0) return 0;
+	uint32_t lo = 0, hi = img->nbya;
+	while (lo < hi) {
+		uint32_t mid = lo + (hi - lo) / 2;
+		if (img->bya[mid].addr <= addr) lo = mid + 1;
+		else hi = mid;
+	}
+	if (lo < img->nbya && img->bya[lo].addr > addr) {
+		size_t d = (size_t)(img->bya[lo].addr - addr);
+		return d > 0x8000 ? 0x8000 : d;
+	}
+	return 0x1000;
+}
+
+int macho_is_main(struct image *img) { return img && img == main_image; }
+
 static g32 sym_in_tree(struct image *img, const char *name)
 {
 	g32 a = macho_sym(img, name);

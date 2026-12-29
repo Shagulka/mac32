@@ -239,7 +239,6 @@ static struct hfn cg[] = {
 	G("_CGDisplayRotation", CGDisplayRotation, "d:u"),
 	G("_CGDisplaySerialNumber", CGDisplaySerialNumber, "u:u"),
 	G("_CGDisplaySetStereoOperation", CGDisplaySetStereoOperation, "i:uuuu"),
-	G("_CGDisplaySwitchToMode", CGDisplaySwitchToMode, "i:uo"),
 	G("_CGDisplayUnitNumber", CGDisplayUnitNumber, "u:u"),
 	G("_CGDisplayUsesOpenGLAcceleration", CGDisplayUsesOpenGLAcceleration, "u:u"),
 	G("_CGDisplayVendorNumber", CGDisplayVendorNumber, "u:u"),

@@ -146,6 +146,7 @@ cmd_run() {
 	esac
 	local c
 	c=$(conf_get cwd); [ -n "$c" ] && cwd=$c
+	export MAC32_APP_CONF="$(conf_file)"
 	while IFS= read -r e; do [ -n "$e" ] && export "$e"; done < <(conf_envs)
 	[ -n "$trace" ] && export MAC32_TRACE=$trace
 

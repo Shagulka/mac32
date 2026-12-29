@@ -469,7 +469,6 @@ static double floatundidf(uint64_t v) { return (double)v; }
 static float floatdisf(int64_t v) { return (float)v; }
 
 // small wrappers whose host type is wider than the guest's
-static uint32_t w_malloc_size(uint32_t p) { return gmalloc_size(p); }
 static int w_tolower(int c) { return tolower(c); }
 static int w_toupper(int c) { return toupper(c); }
 static int w_rand(void) { return rand(); }
@@ -583,13 +582,20 @@ static void t_NSIsSymbolNameDefinedInImage(uint32_t *args, struct hres *r)
 	RET(r->rax != 0);
 }
 
+static void r_malloc(uint32_t *a, struct hres *r) { RET(gmalloc(a[0])); }
+static void r_calloc(uint32_t *a, struct hres *r) { RET(gcalloc(a[0], a[1])); }
+static void r_realloc(uint32_t *a, struct hres *r) { RET(grealloc(a[0], a[1])); }
+static void r_free(uint32_t *a, struct hres *r) { (void)r; gfree(a[0]); }
+static void r_malloc_size(uint32_t *a, struct hres *r) { RET(gmalloc_size(a[0])); }
+static void r_mach_absolute_time(uint32_t *a, struct hres *r) { (void)a; RET64(mach_absolute_time()); }
+
 static struct hfn libc[] = {
 	// memory
-	G("_malloc", gmalloc, "p:u"),
-	G("_calloc", gcalloc, "p:uu"),
-	G("_realloc", grealloc, "p:pu"),
-	G("_free", gfree, "v:p"),
-	G("_malloc_size", w_malloc_size, "u:p"),
+	R("_malloc", r_malloc),
+	R("_calloc", r_calloc),
+	R("_realloc", r_realloc),
+	R("_free", r_free),
+	R("_malloc_size", r_malloc_size),
 	G("_valloc", w_valloc, "p:u"), G("_memalign", w_memalign, "p:uu"),
 	// strings
 	G("_memcpy", memcpy, "p:ppu"),
@@ -685,7 +691,7 @@ static struct hfn libc[] = {
 	R("_gmtime_r", t_gmtime_r), R("_localtime_r", t_localtime_r),
 	R("_mktime", t_mktime), R("_timegm", t_timegm), R("_asctime", t_asctime),
 	R("_strftime", t_strftime), R("_nanosleep", t_nanosleep),
-	G("_mach_absolute_time", mach_absolute_time, "l:"),
+	R("_mach_absolute_time", r_mach_absolute_time),
 	G("_mach_timebase_info", mach_timebase_info, "i:p"),
 	// sysctl
 	R("_sysctl", t_sysctl), R("_sysctlbyname", t_sysctlbyname),

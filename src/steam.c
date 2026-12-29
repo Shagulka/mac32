@@ -44,6 +44,31 @@ static void *sc_sym(const char *name)
 // dropped the heartbeat ones). Signatures come from the newest table by name.
 struct legacy { const char *version, *from; const char *names[72]; };
 static const struct legacy legacy_ifaces[] = {
+	{ "SteamClient011", "SteamClient020", {
+		"CreateSteamPipe", "BReleaseSteamPipe", "ConnectToGlobalUser", "CreateLocalUser",
+		"ReleaseUser", "GetISteamUser", "GetISteamGameServer", "SetLocalIPBinding011",
+		"GetISteamFriends", "GetISteamUtils", "GetISteamMatchmaking", "GetISteamMasterServerUpdater",
+		"GetISteamMatchmakingServers", "GetISteamGenericInterface", "GetISteamUserStats", "GetISteamGameServerStats",
+		"GetISteamApps", "GetISteamNetworking", "GetISteamRemoteStorage", "GetISteamScreenshots",
+		"RunFrame", "GetIPCCallCount", "SetWarningMessageHook", "BShutdownIfAllPipesClosed",
+		"GetISteamHTTP", "Unverified_SteamClient011_25", "Unverified_SteamClient011_26", "Unverified_SteamClient011_27",
+		"Unverified_SteamClient011_28", "Unverified_SteamClient011_29", "Unverified_SteamClient011_30", "Unverified_SteamClient011_31",
+		"Unverified_SteamClient011_32", "Unverified_SteamClient011_33", "Unverified_SteamClient011_34", "Unverified_SteamClient011_35",
+		"Unverified_SteamClient011_36", "Unverified_SteamClient011_37", "Unverified_SteamClient011_38", "Unverified_SteamClient011_39",
+		"Unverified_SteamClient011_40", "Unverified_SteamClient011_41",
+		NULL } },
+	{ "SteamUtils005", "SteamUtils010", {
+		"GetSecondsSinceAppActive", "GetSecondsSinceComputerActive", "GetConnectedUniverse", "GetServerRealTime",
+		"GetIPCountry", "GetImageSize", "GetImageRGBA", "GetCSERIPPort",
+		"GetCurrentBatteryPower", "GetAppID", "SetOverlayNotificationPosition", "IsAPICallCompleted",
+		"GetAPICallFailureReason", "GetAPICallResult", "RunFrame", "GetIPCCallCount",
+		"SetWarningMessageHook", "IsOverlayEnabled", "BOverlayNeedsPresent", "CheckFileSignature",
+		"Unverified_SteamUtils005_20", "Unverified_SteamUtils005_21", "Unverified_SteamUtils005_22", "Unverified_SteamUtils005_23",
+		"Unverified_SteamUtils005_24", "Unverified_SteamUtils005_25", "Unverified_SteamUtils005_26", "Unverified_SteamUtils005_27",
+		"Unverified_SteamUtils005_28", "Unverified_SteamUtils005_29", "Unverified_SteamUtils005_30", "Unverified_SteamUtils005_31",
+		"Unverified_SteamUtils005_32", "Unverified_SteamUtils005_33", "Unverified_SteamUtils005_34", "Unverified_SteamUtils005_35",
+		"Unverified_SteamUtils005_36", "Unverified_SteamUtils005_37",
+		NULL } },
 	// Steamworks 1.42-1.47 (the last SDKs with the SteamGameServer() accessor)
 	{ "SteamGameServer012", "SteamGameServer014", {
 		"InitGameServer", "SetProduct", "SetGameDescription", "SetModDir", "SetDedicatedServer", "LogOn",
@@ -99,6 +124,8 @@ static const struct legacy legacy_ifaces[] = {
 };
 // methods only old versions have
 static const struct smethod legacy_extra[] = {
+	{ "GetISteamMasterServerUpdater", NULL, "I:oiip", 3, -1 },
+	{ "SetLocalIPBinding011", NULL, "v:ouu", 0, -1 },
 	{ "EnableHeartbeats", NULL, "v:oB", 0, -1 }, { "SetHeartbeatInterval", NULL, "v:oi", 0, -1 },
 	{ "ForceHeartbeat", NULL, "v:o", 0, -1 }, { "RunFrame", NULL, "v:o", 0, -1 },
 	{ "GetIPCCallCount", NULL, "u:o", 0, -1 },

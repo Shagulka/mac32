@@ -6,9 +6,9 @@
 
 struct image;
 struct guest_patch {
-	const char *library;	// file name, e.g. "vguimatsurface.dylib"
-	const char *sha256;	// of the library's i386 slice: the one build this fixes
-	const char *game;	// who ships that build
+	const char *library;	// file name, e.g. "vguimatsurface.dylib", or NULL for universal engine patch
+	const char *sha256;	// of the library's i386 slice, or NULL for universal engine patch
+	const char *game;	// who ships that build (or engine family name)
 	const char *what;	// one line for the log
 	int (*apply)(struct image *img);	// nonzero when applied
 };

@@ -9,6 +9,8 @@
 	.text
 	.globl _t_start, _t_end, _t_call32, _t_hostcall32
 	.globl _t_cs32, _t_ds32, _t_tsd_off, _t_dispatch
+	.globl _g32_tolower, _g32_toupper, _g32_strlen, _g32_strcmp
+	.globl _g32_strncmp, _g32_strchr, _g32_strcpy, _g32_fpclassifyf
 	.p2align 4
 _t_start:
 
@@ -145,6 +147,132 @@ hostret32_pop4:
 	pop  %ebp
 	add  $4, %esp
 	ret  $4
+
+# ---- Fast 32-bit in-guest scalar/string routines (zero 32->64 mode switch) --
+# Bulk memcpy/memmove/memset/memcmp and x87 math stay on hostcalls so large
+# buffers and libm use native SIMD/FP instead of slow Rosetta 2 emulation.
+	.p2align 4
+_g32_tolower:
+	movl 4(%esp), %eax
+	leal -65(%eax), %ecx
+	cmpl $26, %ecx
+	jae  1f
+	addl $32, %eax
+1:	ret
+
+	.p2align 4
+_g32_toupper:
+	movl 4(%esp), %eax
+	leal -97(%eax), %ecx
+	cmpl $26, %ecx
+	jae  1f
+	subl $32, %eax
+1:	ret
+
+	.p2align 4
+_g32_strlen:
+	pushl %edi
+	movl 8(%esp), %edi
+	xorl %eax, %eax
+	movl $-1, %ecx
+	cld
+	repne scasb
+	notl %ecx
+	decl %ecx
+	movl %ecx, %eax
+	popl %edi
+	ret
+
+	.p2align 4
+_g32_strcmp:
+	movl 4(%esp), %ecx
+	movl 8(%esp), %edx
+1:	movzbl (%ecx), %eax
+	cmpb (%edx), %al
+	jne  2f
+	testb %al, %al
+	jz   3f
+	incl %ecx
+	incl %edx
+	jmp  1b
+2:	movzbl (%edx), %edx
+	subl %edx, %eax
+3:	ret
+
+	.p2align 4
+_g32_fpclassifyf:
+	movl 4(%esp), %ecx
+	andl $0x7fffffff, %ecx
+	jz   1f
+	cmpl $0x00800000, %ecx
+	jb   2f
+	cmpl $0x7f800000, %ecx
+	jb   3f
+	je   4f
+	movl $1, %eax
+	ret
+1:	movl $3, %eax
+	ret
+2:	movl $5, %eax
+	ret
+3:	movl $4, %eax
+	ret
+4:	movl $2, %eax
+	ret
+
+	.p2align 4
+_g32_strchr:
+	movl 4(%esp), %eax
+	movb 8(%esp), %dl
+1:	movb (%eax), %cl
+	cmpb %dl, %cl
+	je   2f
+	testb %cl, %cl
+	jz   3f
+	incl %eax
+	jmp  1b
+3:	xorl %eax, %eax
+2:	ret
+
+	.p2align 4
+_g32_strncmp:
+	pushl %ebx
+	movl 8(%esp), %ecx
+	movl 12(%esp), %edx
+	movl 16(%esp), %ebx
+	testl %ebx, %ebx
+	jz   3f
+1:	movzbl (%ecx), %eax
+	cmpb (%edx), %al
+	jne  2f
+	testb %al, %al
+	jz   3f
+	incl %ecx
+	incl %edx
+	decl %ebx
+	jnz  1b
+3:	xorl %eax, %eax
+	popl %ebx
+	ret
+2:	movzbl (%edx), %edx
+	subl %edx, %eax
+	popl %ebx
+	ret
+
+	.p2align 4
+_g32_strcpy:
+	pushl %ebx
+	movl 8(%esp), %eax
+	movl %eax, %edx
+	movl 12(%esp), %ecx
+1:	movb (%ecx), %bl
+	movb %bl, (%edx)
+	incl %ecx
+	incl %edx
+	testb %bl, %bl
+	jnz  1b
+	popl %ebx
+	ret
 
 
 	.code64

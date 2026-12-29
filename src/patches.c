@@ -7,10 +7,11 @@
 #include <CommonCrypto/CommonDigest.h>
 
 // ---- the list: one entry per file in patches/ ----------------------------------
-extern const struct guest_patch patch_source2024_vguimatsurface, patch_css2024_launcher;
+extern const struct guest_patch patch_source2024_vguimatsurface, patch_css2024_launcher, patch_telltale_engine;
 static const struct guest_patch *const all[] = {
 	&patch_source2024_vguimatsurface,
 	&patch_css2024_launcher,
+	&patch_telltale_engine,
 };
 
 int patch_jump(struct image *img, const char *fn, struct hfn *h)
@@ -39,22 +40,25 @@ void apply_guest_patches(struct image *img)
 	char hash[65] = "";
 	for (size_t i = 0; i < sizeof all / sizeof all[0]; i++) {
 		const struct guest_patch *p = all[i];
-		if (strcmp(base, p->library)) continue;
+		if (p->library && strcmp(base, p->library)) continue;
+		if (!p->library && !macho_is_main(img)) continue;
 		if (getenv("MAC32_NOPATCH")) {
 			fprintf(stderr, "[mac32] patch for %s (%s) skipped: MAC32_NOPATCH is set\n", base, p->game);
 			continue;
 		}
-		if (!*hash) {
-			size_t n;
-			const uint8_t *f = macho_file_bytes(img, &n);
-			sha256_hex(f, n, hash);
-		}
-		if (strcmp(hash, p->sha256)) {
-			LOG("patch for %s (%s) not applied: this build is %.16s..., the patch is for %.16s...\n",
-			    base, p->game, hash, p->sha256);
-			continue;
+		if (p->sha256) {
+			if (!*hash) {
+				size_t n;
+				const uint8_t *f = macho_file_bytes(img, &n);
+				sha256_hex(f, n, hash);
+			}
+			if (strcmp(hash, p->sha256)) {
+				LOG("patch for %s (%s) not applied: this build is %.16s..., the patch is for %.16s...\n",
+				    base, p->game, hash, p->sha256);
+				continue;
+			}
 		}
 		if (p->apply(img)) fprintf(stderr, "[mac32] patched %s (%s): %s\n", base, p->game, p->what);
-		else fprintf(stderr, "[mac32] patch for %s (%s) matched the build but could not be applied\n", base, p->game);
+		else if (p->sha256) fprintf(stderr, "[mac32] patch for %s (%s) matched the build but could not be applied\n", base, p->game);
 	}
 }

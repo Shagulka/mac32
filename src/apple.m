@@ -10,6 +10,9 @@
 #import <CFNetwork/CFNetwork.h>
 #import <SystemConfiguration/SystemConfiguration.h>
 #include "thunks.h"
+#include "metal_present.h"
+
+static int w_CGLFlushDrawable(CGLContextObj c) { return m32_metal_present_cgl(c); }
 
 // Boolean / OSErr results: the host leaves junk above the low byte/half
 static int w_CFBooleanGetValue(CFBooleanRef b) { return CFBooleanGetValue(b) ? 1 : 0; }
@@ -80,7 +83,17 @@ static uint32_t w_GetCurrentEventButtonState(void)
 	}
 	return state;
 }
-static int w_CGWarpMouseCursorPosition(float x, float y) { return CGWarpMouseCursorPosition(CGPointMake(x, y)); }
+static int w_CGWarpMouseCursorPosition(float x, float y)
+{
+	double dx = x, dy = y;
+	if (m32_fs_is_active()) {
+		m32_fs_unmap_cg_point(&dx, &dy, 0);
+		CGError e = CGWarpMouseCursorPosition(CGPointMake(dx, dy));
+		CGAssociateMouseAndMouseCursorPosition(true);
+		return e;
+	}
+	return CGWarpMouseCursorPosition(CGPointMake(dx, dy));
+}
 static int32_t w_CFArrayGetCount(CFArrayRef a) { return (int32_t)CFArrayGetCount(a); }
 static const void *w_CFArrayGetValueAtIndex(CFArrayRef a, int32_t i) { return CFArrayGetValueAtIndex(a, i); }
 static int32_t w_CFDataGetLength(CFDataRef d) { return (int32_t)CFDataGetLength(d); }
@@ -169,6 +182,10 @@ static CFDictionaryRef mode_dict(CGDisplayModeRef m)
 	d[@"Mode"] = @(CGDisplayModeGetIODisplayModeID(m));
 	d[@"IOFlags"] = @(CGDisplayModeGetIOFlags(m));
 	d[@"UsableForDesktopGUI"] = @(CGDisplayModeIsUsableForDesktopGUI(m));
+	if (m32_telltale_mode) {
+		d[@"SafeForHardware"] = @YES;
+		d[@"Stretched"] = @NO;
+	}
 	return (CFDictionaryRef)CFBridgingRetain(d);
 }
 static void t_CGDisplayAvailableModes(uint32_t *args, struct hres *r)
@@ -176,10 +193,23 @@ static void t_CGDisplayAvailableModes(uint32_t *args, struct hres *r)
 	CFArrayRef a = CGDisplayAvailableModes(A(0));
 	if (!a) {
 		NSMutableArray *out = [NSMutableArray array];
+		CGDisplayModeRef cur = CGDisplayCopyDisplayMode(A(0));
+		size_t curW = cur ? CGDisplayModeGetWidth(cur) : 0;
+		size_t curH = cur ? CGDisplayModeGetHeight(cur) : 0;
+		int hasCur = 0;
 		CFArrayRef ms = CGDisplayCopyAllDisplayModes(A(0), NULL);
-		for (CFIndex i = 0; ms && i < CFArrayGetCount(ms); i++)
-			[out addObject:(id)mode_dict((CGDisplayModeRef)CFArrayGetValueAtIndex(ms, i))];
+		for (CFIndex i = 0; ms && i < CFArrayGetCount(ms); i++) {
+			CGDisplayModeRef m = (CGDisplayModeRef)CFArrayGetValueAtIndex(ms, i);
+			if (cur && CGDisplayModeGetWidth(m) == curW && CGDisplayModeGetHeight(m) == curH)
+				hasCur = 1;
+			[out addObject:(id)mode_dict(m)];
+		}
 		if (ms) CFRelease(ms);
+		if (cur) {
+			if (!hasCur && curW > 0 && curH > 0)
+				[out addObject:(id)mode_dict(cur)];
+			CGDisplayModeRelease(cur);
+		}
 		a = (CFArrayRef)CFBridgingRetain(out);
 	}
 	RET(hobj_wrap((void *)a));
@@ -537,7 +567,7 @@ static struct hfn apple[] = {
 	G("_CGLGetParameter", CGLGetParameter, "i:oup"),
 	G("_CGLDescribeRenderer", CGLDescribeRenderer, "i:oiup"),
 	G("_CGLErrorString", CGLErrorString, "S:i"),
-	G("_CGLFlushDrawable", CGLFlushDrawable, "i:o"),
+	G("_CGLFlushDrawable", w_CGLFlushDrawable, "i:o"),
 	G("_CGLLockContext", CGLLockContext, "i:o"),
 	G("_CGLUnlockContext", CGLUnlockContext, "i:o"),
 };

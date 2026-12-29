@@ -16,6 +16,7 @@ videos, mouse, keyboard, saves and Steam.
 
 | App | Status |
 |---|---|
+| The Walking Dead (Season 1, Steam) & Telltale Tool games | Plays cleanly at locked 60 base / 120 FG FPS on Apple Silicon. Universal Telltale Tool engine patch adds MetalFX/AA/FG/3D-Only/Render Scale/Full Screen/FPS/HUD straight into Graphics Settings, fixes blocky Mac PCF shadows, batches foliage micro-draws, fixes WASD & non-Latin layouts, and skips startup logos & dead telemetry pings. |
 | Portal 2 (Steam) | Plays start to finish. Survives long sessions and quits cleanly. |
 | Half-Life (25th anniversary build) | Menu, New Game and maps work. |
 | Portal, Half-Life 2 (Nov 2024 Mac builds) | Menus and maps load. Valve's build cannot make fonts; mac32 patches that in memory (see [Game patches](#game-patches)). Sound and a full playthrough not tested. |
@@ -162,16 +163,29 @@ separately, and mac32 has not been tried with it.
 For the full story of how each part was built, see the
 [development journal](docs/journal.md).
 
+## Metal Presenter, MetalFX & Frame Generation
+
+For 32-bit OpenGL games on Apple Silicon and modern macOS, `src/metal_present.m` provides a zero-copy `IOSurface` → Metal presentation pipeline:
+
+- **MetalFX Spatial Upscaler** (`MAC32_METAL_UPSCALE=0|1|2|3`): `OFF`, `1.5X Balanced` (`1`), `1.25X Performance` (`2`, with 1x UI blit & CAS), and `2X Native` (`3`).
+- **Metal Optical-Flow 2x Frame Generation** (`MAC32_METAL_FG=0|1|2`): `OFF`, `2X Fast` (`1`, single-direction 3-level pyramid), and `2X Quality` (`2`, bidirectional forward-backward occlusion-aware synthesis fused directly into the present shader). Runs on an async dual-queue `MTLEvent` pipeline paced for 120 Hz ProMotion.
+- **Metal FXAA & 3D-Only Split** (`MAC32_METAL_AA=1`, `MAC32_UI_SPLIT=1`, `MAC32_RENDER_SCALE=35..100`): applies anti-aliasing, upscaling, and frame generation to the 3D world while keeping UI/subtitles crisp at native resolution.
+- **Borderless Native Fullscreen** (`MAC32_FULL_SCREEN=0|1|2`): replaces deprecated legacy `NSOpenGLContext -setFullScreen` / `CGDisplaySwitchToMode` with a borderless Retina fullscreen window supporting 16:9 (`0`), Full Mac Screen (`1`), and No-Notch (`2`).
+- **Precision FPS Limiter & 4-Line Telemetry HUD** (`MAC32_FPS_LIMIT=<N>`, `MAC32_HUD=1`): live FPS/frametime, resolution & active Metal modes, system CPU %, Apple Silicon GPU %, RAM (total + app), and Battery %, live Watts (`-XX.XW`/`+XX.XW`), and remaining time.
+- **Hotkeys** (Telltale games: `F6`–`F9` or `Ctrl+Opt+U/G/F/H`; other games with `MAC32_METAL=1`: `Ctrl+Opt+U/G/F/H` only so `F6`–`F9` quicksave/quickload stay untouched): cycle MetalFX (`F6`/`U`), cycle Frame Gen (`F7`/`G`), cycle FPS limit (`F8`/`F`), toggle HUD (`F9`/`H`).
+- **Modern macOS Input Fixes**: local physical key-state tracking for `CGEventSourceKeyState` (works without Input Monitoring TCC on macOS 15+) and physical ANSI keyCode fallback so `WASD` and action keys work on non-Latin (e.g. Cyrillic) keyboard layouts.
+
 ## Game patches
 
 Some old Mac builds have bugs that would stop them on any Mac. mac32 fixes those
 in memory when the library loads; the files on disk never change. Each patch
-lives in `patches/`, one file per game library, and runs only on the exact build
-it was written for (SHA-256 of the library's i386 code), so a fixed build from
-the vendor is left alone. `MAC32_NOPATCH=1` turns them all off.
+lives in `patches/`, and either targets an exact build (SHA-256 of its i386
+code) or dynamically fingerprints an engine family. `MAC32_NOPATCH=1` turns them
+all off.
 
 | Game | Library and build | What is wrong | What the patch does |
 |---|---|---|---|
+| Telltale Tool Engine (The Walking Dead S1/S2, The Wolf Among Us, Tales from the Borderlands, etc.) | Universal (`patches/telltale_engine.c`, dynamic symbol & call-site scan) | Legacy Mac builds suffer from broken `hlsl2glsl` PCF shadows (`vec4(step(..., Depths.x))`), 512x512 shadow maps, heavy unbatched foliage draw calls, 20s startup hangs on dead `ping telltalegames.com`, and no Retina/MetalFX/FG controls. | Dynamically upgrades shadow maps (512→1024, override via `MAC32_SHADOW_SIZE`), fixes PCF GLSL shaders, batches micro-draws (`MAC32_BATCH=1`), hooks 3D-only render scale & UI split, injects 8 Metal/FPS/HUD controls into in-game Graphics Settings, and skips legal/logo intros (`MAC32_SKIP_INTRO=0` to restore). |
 | Half-Life 2, Portal (Nov 25 2024 Mac builds) | `bin/vguimatsurface.dylib`, SHA-256 `6d5d9660de74…` | Font creation was compiled out: `CFontManager::CreateOrFindWin32Font` stores a NULL font and the next lookup crashes. The leftover `COSXFont` class does not match the font interface the rest of the library uses, so no font could ever be made. | Replaces that function with one that makes mac32's own fonts, drawn with CoreText (`src/srcfont.m`), and registers the game's own `.ttf` files. |
 | Counter-Strike: Source (last Mac build) | `bin/launcher.dylib`, SHA-256 `7e48beb8d372…` | `CSDLMgr::CreateHiddenGameWindow` creates the game window only with `-vulkan`, and `-vulkan` needs `shaderapivk`, which the Mac build does not ship. Without it the game stops with "Failed to create SDL window". | Makes it create the window in OpenGL mode too, with the OpenGL flag (two bytes). |
 

@@ -11,6 +11,7 @@
 #import <CoreAudio/CoreAudio.h>
 #include <mach/mach.h>
 #include "thunks.h"
+#include "metal_present.h"
 
 #define U32(a) (*(uint32_t *)G2H(a))
 static float F32(uint32_t w) { float f; memcpy(&f, &w, 4); return f; }
@@ -98,7 +99,14 @@ static CFStringRef w_CGDisplayModeCopyPixelEncoding(CGDisplayModeRef m)
 }
 static void t_CGDisplayMoveCursorToPoint(uint32_t *args, struct hres *r)
 {
-	RET(CGDisplayMoveCursorToPoint(A(0), CGPointMake(F32(A(1)), F32(A(2)))));
+	double x = F32(A(1)), y = F32(A(2));
+	if (m32_fs_is_active() && m32_fs_unmap_cg_point(&x, &y, 0)) {
+		CGError e = CGWarpMouseCursorPosition(CGPointMake(x, y));
+		CGAssociateMouseAndMouseCursorPosition(true);
+		RET(e);
+		return;
+	}
+	RET(CGDisplayMoveCursorToPoint(A(0), CGPointMake(x, y)));
 }
 static void t_CGDisplayScreenSize(uint32_t *args, struct hres *r)
 {
@@ -227,7 +235,11 @@ static void t_NSMouseInRect(uint32_t *args, struct hres *r)
 	RET(NSMouseInRect(p, rc, (A(6) & 0xff) != 0));
 }
 static int w_CGSetLocalEventsSuppressionInterval(double s) { return CGSetLocalEventsSuppressionInterval(s); }
-static int w_CGEventSourceKeyState(int st, uint32_t key) { return CGEventSourceKeyState(st, (CGKeyCode)key); }
+static int w_CGEventSourceKeyState(int st, uint32_t key)
+{
+	if (m32_telltale_mode && m32_is_key_down(key)) return 1;
+	return CGEventSourceKeyState(st, (CGKeyCode)key);
+}
 static void t_HideMenuBar(uint32_t *args, struct hres *r) { (void)args; (void)r; [NSMenu setMenuBarVisible:NO]; }
 static void t_ShowMenuBar(uint32_t *args, struct hres *r) { (void)args; (void)r; [NSMenu setMenuBarVisible:YES]; }
 static void t_NSPointInRect(uint32_t *args, struct hres *r)
@@ -278,9 +290,46 @@ extern CFDictionaryRef CGDisplayBestModeForParameters(CGDirectDisplayID, size_t,
 extern CGError CGGetDisplayTransferByFormula(CGDirectDisplayID, CGGammaValue *, CGGammaValue *, CGGammaValue *,
 					     CGGammaValue *, CGGammaValue *, CGGammaValue *, CGGammaValue *,
 					     CGGammaValue *, CGGammaValue *);
+extern CGError CGDisplaySwitchToMode(CGDirectDisplayID, CFDictionaryRef);
 static CFDictionaryRef w_CGDisplayBestModeForParameters(uint32_t d, uint32_t bpp, uint32_t w, uint32_t h, boolean_t *exact)
 {
-	return CGDisplayBestModeForParameters(d, bpp, w, h, exact);
+	if (!m32_telltale_mode) return CGDisplayBestModeForParameters(d, bpp, w, h, exact);
+	// Always honor the exact resolution requested by the game rather than letting
+	// deprecated CGDisplayBestModeForParameters snap to a 2x Retina mode (which
+	// would mismatch the game's glViewport and shrink rendering to 1/4 of the frame).
+	if (exact) *exact = 1;
+	NSDictionary *dict = @{
+		@"Width": @(w),
+		@"Height": @(h),
+		@"BitsPerPixel": @(bpp ? bpp : 32),
+		@"BitsPerSample": @8,
+		@"SamplesPerPixel": @3,
+		@"RefreshRate": @60,
+		@"SafeForHardware": @YES,
+		@"UsableForDesktopGUI": @YES,
+		@"Stretched": @NO,
+	};
+	return (CFDictionaryRef)CFBridgingRetain(dict);
+}
+static void t_CGDisplaySwitchToMode(uint32_t *args, struct hres *r)
+{
+	if (!m32_telltale_mode) {
+		RET(CGDisplaySwitchToMode(A(0), hobj_unwrap(A(1))));
+		return;
+	}
+	NSDictionary *d = hobj_unwrap(A(1));
+	if ([d isKindOfClass:[NSDictionary class]]) {
+		int w = [d[@"Width"] intValue];
+		int h = [d[@"Height"] intValue];
+		if (w > 0 && h > 0) m32_fs_set_requested_size(w, h);
+	}
+	RET(0);
+}
+static void t_CGReleaseDisplays(uint32_t *args, struct hres *r)
+{
+	(void)args;
+	if (m32_fs_is_active()) m32_fs_exit();
+	RET(0);
 }
 static void t_nsvErr(uint32_t *args, struct hres *r) { (void)args; RET(-35); }
 static void t_palette_new(uint32_t *args, struct hres *r) { (void)args; RET(hobj_wrap((void *)kCFNull)); }
@@ -321,11 +370,12 @@ static struct hfn apple2_fns[] = {
 	R("_CGDisplayBaseAddress", t_zero), R("_CGDisplayBytesPerRow", t_zero), R("_CGDisplayBeamPosition", t_zero),
 	R("_CGDisplayWaitForBeamPositionOutsideLines", t_ok),
 	G("_CGDisplayBestModeForParameters", w_CGDisplayBestModeForParameters, "o:uuuup"),
+	R("_CGDisplaySwitchToMode", t_CGDisplaySwitchToMode),
 	G("_CGGetDisplayTransferByFormula", CGGetDisplayTransferByFormula, "i:uppppppppp"),
 	R("_CGAcquireDisplayFadeReservation", t_fade_reserve), R("_CGDisplayFade", t_ok),
 	R("_CGReleaseDisplayFadeReservation", t_ok),
 	R("_CGCaptureAllDisplays", t_ok), R("_CGDisplayCapture", t_ok),
-	R("_CGDisplayRelease", t_ok), R("_CGReleaseAllDisplays", t_ok),
+	R("_CGDisplayRelease", t_CGReleaseDisplays), R("_CGReleaseAllDisplays", t_CGReleaseDisplays),
 	G("_CGDisplayIsMain", w_CGDisplayIsMain, "i:u"), G("_CGDisplayMirrorsDisplay", CGDisplayMirrorsDisplay, "u:u"),
 	G("_CGDisplayModeCopyPixelEncoding", w_CGDisplayModeCopyPixelEncoding, "o:o"),
 	G("_CGDisplayModeGetIOFlags", w_CGDisplayModeGetIOFlags, "u:o"),

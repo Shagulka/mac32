@@ -19,6 +19,7 @@
 #include <sys/mman.h>
 #include <ctype.h>
 #include "thunks.h"
+#include "metal_present.h"
 
 @interface NSInvocation (Private)
 - (void)invokeUsingIMP:(IMP)imp;
@@ -567,6 +568,17 @@ static int ui_on_main(id target, const char *sel)
 	return 0;
 }
 
+static int nsgl_attr_has_arg(uint32_t a)
+{
+	switch (a) {
+	case 7: case 8: case 11: case 12: case 13: case 14:
+	case 55: case 56: case 70: case 84: case 99: case 128:
+		return 1;
+	default:
+		return 0;
+	}
+}
+
 // Give NSApp the class of a program's NSApplication subclass. Only a strict
 // subclass of NSApp's current class qualifies: that lets a deeper subclass
 // (NSValveApplication) replace one that registered first, and never moves NSApp
@@ -653,6 +665,71 @@ static void call_host(id target, Class super_cls, SEL hsel, const char *selname,
 		[(NSOpenGLContext *)target makeCurrentContext];
 		gl_note_context(CGLGetCurrentContext());
 		return;
+	}
+	if (!super_cls && m32_telltale_mode && !strcmp(selname, "initWithAttributes:") && [target isKindOfClass:[NSOpenGLPixelFormat class]] && ga[0]) {
+		const uint32_t *src = G2H(ga[0]);
+		NSOpenGLPixelFormatAttribute clean[128];
+		int i = 0, k = 0, stripped = 0, has_norec = 0, had_fs = 0;
+		while (src[i] && k < 123) {
+			uint32_t a = src[i];
+			if (a == 54) { stripped = 1; had_fs = 1; i += 1; continue; }	// NSOpenGLPFAFullScreen (removed)
+			if (a == 84) { stripped = 1; i += 2; continue; }		// NSOpenGLPFAScreenMask + mask
+			if (a == 72) has_norec = 1;					// NSOpenGLPFANoRecovery
+			if (nsgl_attr_has_arg(a)) {
+				clean[k++] = (NSOpenGLPixelFormatAttribute)a;
+				clean[k++] = (NSOpenGLPixelFormatAttribute)src[i + 1];
+				i += 2;
+			} else {
+				clean[k++] = (NSOpenGLPixelFormatAttribute)a;
+				i += 1;
+			}
+		}
+		// Match windowed virtual-screen list when stripping PFAFullScreen so shareContext succeeds
+		if (had_fs && !has_norec && k < 126) clean[k++] = (NSOpenGLPixelFormatAttribute)72;
+		clean[k] = 0;
+		if (stripped) LOG("objc: stripped legacy NSOpenGLPFAFullScreen/ScreenMask attributes\n");
+		id res = [(NSOpenGLPixelFormat *)target initWithAttributes:clean];
+		r->rax = objc_wrap(res);
+		return;
+	}
+	if (!super_cls && m32_telltale_mode && !strcmp(selname, "initWithFormat:shareContext:") && [target isKindOfClass:[NSOpenGLContext class]]) {
+		NSOpenGLPixelFormat *fmt = objc_unwrap(ga[0]);
+		NSOpenGLContext *share = objc_unwrap(ga[1]);
+		NSOpenGLContext *ctx = [(NSOpenGLContext *)target initWithFormat:fmt shareContext:share];
+		if (!ctx && share) {
+			CGLPixelFormatObj spix = CGLGetPixelFormat((CGLContextObj)[share CGLContextObj]);
+			if (spix) {
+				NSOpenGLPixelFormat *sfmt = [[NSOpenGLPixelFormat alloc] initWithCGLPixelFormatObj:spix];
+				ctx = [[NSOpenGLContext alloc] initWithFormat:sfmt shareContext:share];
+				[sfmt release];
+				fprintf(stderr, "[mac32] objc: NSOpenGLContext initWithFormat:shareContext: retried with shared pixel format -> %s\n",
+					ctx ? "ok" : "nil");
+			}
+		}
+		r->rax = objc_wrap(ctx);
+		return;
+	}
+	if (!super_cls && m32_telltale_mode && !strcmp(selname, "setFullScreen") && [target isKindOfClass:[NSOpenGLContext class]]) {
+		m32_fs_enter(target);
+		return;
+	}
+	if (!super_cls && m32_telltale_mode && !strcmp(selname, "clearDrawable") && [target isKindOfClass:[NSOpenGLContext class]]) {
+		int was_fs = m32_fs_is_ctx(target);
+		[(NSOpenGLContext *)target clearDrawable];
+		if (was_fs) m32_fs_exit();
+		return;
+	}
+	if (!super_cls && (m32_telltale_mode || m32_metal_wants_present()) && !strcmp(selname, "flushBuffer") && [target isKindOfClass:[NSOpenGLContext class]]) {
+		m32_metal_present_nsgl(target);
+		return;
+	}
+	if (!strcmp(selname, "mouseLocation") && object_isClass(target) && target == (id)[NSEvent class] && m32_fs_is_active()) {
+		double mx = 0, my = 0;
+		if (m32_fs_map_mouse_location(&mx, &my)) {
+			float f[2] = { (float)mx, (float)my };
+			memcpy(&r->rax, f, 8);
+			return;
+		}
 	}
 	// +[ProgramApp sharedApplication] after mac32 made a plain NSApp (see
 	// mac32_early_app): give that object the program's class, so its
@@ -742,6 +819,37 @@ static void call_host(id target, Class super_cls, SEL hsel, const char *selname,
 		ret_h2g(rt, rv, r, sret);
 	}
 	[inv release];
+	if (m32_telltale_mode && r->rax && (!strcmp(selname, "charactersIgnoringModifiers") || !strcmp(selname, "characters")) &&
+	    [target isKindOfClass:[NSEvent class]]) {
+		NSEvent *kev = (NSEvent *)target;
+		if (kev.type == NSEventTypeKeyDown || kev.type == NSEventTypeKeyUp) {
+			NSString *ks = (NSString *)objc_unwrap((g32)r->rax);
+			if (ks && ks.length > 0) {
+				unichar ch = [ks characterAtIndex:0];
+				if (ch >= 0x80 && ch < 0xf700) {
+					// Map physical ANSI keyCode -> Latin ASCII so WASD/E/Q work on non-Latin (e.g. Russian) layouts
+					static const char kAnsiMap[64] = {
+						[0]='a',  [1]='s',  [2]='d',  [3]='f',  [4]='h',  [5]='g',  [6]='z',  [7]='x',
+						[8]='c',  [9]='v',  [11]='b', [12]='q', [13]='w', [14]='e', [15]='r', [16]='y',
+						[17]='t', [18]='1', [19]='2', [20]='3', [21]='4', [22]='6', [23]='5', [24]='=',
+						[25]='9', [26]='7', [27]='-', [28]='8', [29]='0', [30]=']', [31]='o', [32]='u',
+						[33]='[', [34]='i', [35]='p', [37]='l', [38]='j', [39]='\'',[40]='k', [41]=';',
+						[42]='\\',[43]=',', [44]='/', [45]='n', [46]='m', [47]='.', [50]='`'
+					};
+					unsigned short kc = kev.keyCode;
+					if (kc < 64 && kAnsiMap[kc]) {
+						unichar ac = (unichar)kAnsiMap[kc];
+						if (!strcmp(selname, "characters") && (kev.modifierFlags & NSEventModifierFlagShift) &&
+						    ac >= 'a' && ac <= 'z') ac = (unichar)(ac - 32);
+						r->rax = objc_wrap([NSString stringWithCharacters:&ac length:1]);
+					}
+				}
+			}
+		}
+	}
+	if ((m32_telltale_mode || m32_metal_wants_present()) && !strcmp(selname, "nextEventMatchingMask:untilDate:inMode:dequeue:") && r->rax) {
+		if (m32_metal_handle_event(objc_unwrap((g32)r->rax))) r->rax = 0;
+	}
 	sync_nsapp();
 }
 
@@ -1022,6 +1130,23 @@ static void msgsend(uint32_t *a, struct hres *r, int kind)
 	if (!imp && gc && !classmethod && !supcls && synth_property(gc, objc_unwrap(self), sel, ga, r)) return;
 	if (!imp && !gc && !supcls) imp = host_category_imp(objc_unwrap(self), sel);
 	if (imp) {
+		// WalkingDead101 calls -[MyOpenGLView DoGLFullScreen] synchronously from inside
+		// prepareOpenGL (during nib/display cycle) and from drawRect: -> goFullScreen:.
+		// Entering FullScreenMessageLoop there blocks NSDisplayCycle forever so the
+		// fullscreen NSWindow never commits to WindowServer (stuck at onscr=0, 0x0).
+		// Deferring DoGLFullScreen to the next main runloop turn lets display finish first.
+		if (m32_telltale_mode && !strcmp(sel, "DoGLFullScreen") && !sret && !classmethod) {
+			static int fs_defer_busy = 0;
+			if (fs_defer_busy) { r->rax = 1; return; }
+			fs_defer_busy = 1;
+			g32 a0 = self, a1 = gsel;
+			dispatch_async(dispatch_get_main_queue(), ^{
+				gcall(imp, 2, a0, a1);
+				fs_defer_busy = 0;
+			});
+			r->rax = 1;
+			return;
+		}
 		uint32_t v[24];
 		int k = 0;
 		if (sret) v[k++] = sret;
@@ -1901,6 +2026,11 @@ void mac32_early_app(void)
 		if ([h isSubclassOfClass:[NSApplication class]]) c = h;
 	}
 	if (!c || ![c isSubclassOfClass:[NSApplication class]]) c = [NSApplication class];
+	if (m32_telltale_mode) {
+		// Opt only Telltale games into native Retina backing while keeping Mac32.app
+		// NSHighResolutionCapable=false for all other 32-bit apps.
+		[[NSUserDefaults standardUserDefaults] registerDefaults:@{@"AppleMagnifiedMode": @NO}];
+	}
 	[c sharedApplication];
 	[NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
 	LOG("objc: NSApp is a %s\n", class_getName(object_getClass(NSApp)));
