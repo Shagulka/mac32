@@ -8,7 +8,7 @@
 
   Their MIT license and copyright notice are in `LICENSE-Steamworks.NET.txt`.
 
-- `patches/portal2_drawing_thread.c` has code from 32Silicon by Jackson Dam (MIT,
+- `patches/portal2_drawing_thread.c` and `patches/source_workers.c` have code from 32Silicon by Jackson Dam (MIT,
   https://github.com/JacksonDam/32Silicon). The license and copyright notice are in
   `LICENSE-32Silicon.txt`.
 
