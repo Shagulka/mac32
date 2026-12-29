@@ -100,7 +100,7 @@ static void update_cursor(void)
 	if (!NSApp.active) return;
 	NSWindow *w = NSApp.keyWindow;
 	pthread_mutex_lock(&made_lock);
-	NSCursor *requested = carbon_cursor && w && CFSetContainsValue(made, w) ? [carbon_cursor retain] : nil;
+	NSCursor *requested = carbon_cursor && w && made && CFSetContainsValue(made, w) ? [carbon_cursor retain] : nil;
 	pthread_mutex_unlock(&made_lock);
 	if (!requested) return;
 	NSView *view = w.contentView;
