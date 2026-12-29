@@ -267,6 +267,7 @@ static uint32_t nmaps, capmaps;
 static GLuint s_bound_buf[4];
 static int s_bound_buf_valid[4];
 static int s_in_dlist = 0;
+int m32_gl_in_dlist(void) { return s_in_dlist; }
 static inline int gl_cache_on(void) { return m32_telltale_mode && !s_in_dlist; }
 static void batch_invalidate_buf(GLuint buf);
 static void batch_reset_active(void);

@@ -10,6 +10,7 @@
 // Return codes: v, i, u, p, l, d, f (d and f come back in st(0)).
 #include "mac32.h"
 #include "thunks.h"
+#include "gl_metal.h"
 #include <OpenGL/OpenGL.h>
 #include <string.h>
 #include <stdarg.h>
@@ -48,6 +49,12 @@ static void hadd(struct hfn *f)
 	hash[h] = f;
 }
 
+struct hfn *thunk_find(const char *name) { return hfind(name); }
+void thunk_each(void (*fn)(struct hfn *f))
+{
+	for (int i = 0; i < 1 << HBITS; i++) if (hash[i]) fn(hash[i]);
+}
+
 static uint8_t is_batch_ok_name(const char *name)
 {
 	return !strcmp(name, "_glDrawRangeElements") ||
@@ -60,6 +67,7 @@ void thunk_register(struct hfn *list, size_t n)
 	for (size_t i = 0; i < n; i++) {
 		if (hfind(list[i].name)) die("duplicate host symbol %s", list[i].name);
 		list[i].gl = !strncmp(list[i].name, "_gl", 3);
+		list[i].leaf = list[i].gl && strncmp(list[i].name, "_glu", 4);	// (GLU has callbacks)
 		list[i].batch_ok = list[i].gl ? is_batch_ok_name(list[i].name) : 0;
 		hadd(&list[i]);
 	}
@@ -71,6 +79,7 @@ void thunk_override(struct hfn *list, size_t n)
 	for (size_t i = 0; i < n; i++) {
 		struct hfn *f = &list[i];
 		f->gl = !strncmp(f->name, "_gl", 3);
+		f->leaf = f->gl && strncmp(f->name, "_glu", 4);
 		f->batch_ok = f->gl ? is_batch_ok_name(f->name) : 0;
 		struct hfn *old = hfind(f->name);
 		if (old) {
@@ -79,7 +88,9 @@ void thunk_override(struct hfn *list, size_t n)
 			old->sig = f->sig;
 			old->ctx = f->ctx;
 			old->gl = f->gl;
+			old->leaf = f->leaf;
 			old->batch_ok = f->batch_ok;
+			old->fast = 0;
 		} else {
 			hadd(f);
 		}
@@ -105,12 +116,6 @@ static g32 bind_entry(struct hfn *f)
 
 g32 host_lookup(const char *name)
 {
-	extern int trace_calls;
-	extern g32 cpu_guest_fast(const char *name);
-	if (!trace_calls) {
-		g32 fast = cpu_guest_fast(name);
-		if (fast) return fast;
-	}
 	os_unfair_lock_lock(&tlock);
 	struct hfn *f = hfind(name);
 	if (!f) {
@@ -124,11 +129,19 @@ g32 host_lookup(const char *name)
 	}
 	// failure stubs made for an earlier image do not count as provided
 	g32 a = f && f->kind != 'M' ? bind_entry(f) : 0;
+	if (a && f->fast && !trace_calls) a = f->fast;	// (-t shows every call, so none may skip the host)
 	os_unfair_lock_unlock(&tlock);
 	return a;
 }
 
-static void call_missing(uint32_t *args, struct hres *r);
+// cpu_fast_init: the host stub of a function, or its fast entry to remember
+static g32 bind_fast(const char *name, g32 fast)
+{
+	struct hfn *f = hfind(name);
+	if (!f) die("no host function %s behind the fast path", name);
+	if (fast) f->fast = fast;
+	return bind_entry(f);
+}
 
 g32 missing_stub(const char *name)
 {
@@ -147,9 +160,8 @@ g32 missing_stub(const char *name)
 
 const char *hostcall_name(uint32_t idx) { return idx < nhfn ? table[idx]->name : "?"; }
 
-static __thread uint32_t cur_idx;
 void guest_backtrace(g32 ret, g32 ebp);
-static void call_missing(uint32_t *args, struct hres *r)
+static void call_missing(struct hfn *h, uint32_t *args, struct hres *r)
 {
 	// Say so once, answer 0 and go on: with MAC32_MISSING=log, to list what a
 	// program needs, and always when Apple's own QuickTime asks. It has many
@@ -157,16 +169,15 @@ static void call_missing(uint32_t *args, struct hres *r)
 	static int go_on = -1;
 	if (go_on < 0) { const char *e = getenv("MAC32_MISSING"); go_on = e && !strcmp(e, "log"); }
 	if (go_on || macho_in_quicktime(args[-1])) {
-		struct hfn *h = table[cur_idx];
 		if (!h->ctx) { h->ctx = h; fprintf(stderr, "[mac32] MISSING %s, from %s\n", h->name, macho_addr_name(args[-1], &(g32){0})); }
 		r->rax = 0;
 		return;
 	}
 	(void)r;
 	// host-call frame: [ebx][edi][esi][ebp][idx][ret][args...]
-	fprintf(stderr, "[mac32] guest called unimplemented function %s\n", table[cur_idx]->name);
+	fprintf(stderr, "[mac32] guest called unimplemented function %s\n", h->name);
 	guest_backtrace(args[-1], args[-3]);
-	die("unimplemented: %s", table[cur_idx]->name);
+	die("unimplemented: %s", h->name);
 }
 
 void call_sig(void *fn, const char *sig, const char *name, uint32_t *a, struct hres *r);
@@ -325,14 +336,13 @@ int trace_match(const char *name)
 	return 0;
 }
 
-// the last host calls of each thread, printed by the crash handler
-#define RING 32
-static __thread uint32_t ring[RING], ring_n;
+// the last host calls of this thread, printed by the crash handler
 void print_recent_calls(void)
 {
+	struct hthread *t = hthread();
 	fprintf(stderr, "  last host calls on this thread (oldest first):\n   ");
-	for (uint32_t i = ring_n > RING ? ring_n - RING : 0; i < ring_n; i++)
-		fprintf(stderr, " %s", table[ring[i % RING]]->name);
+	for (uint32_t i = t->calls > RECENT_CALLS ? t->calls - RECENT_CALLS : 0; i < t->calls; i++)
+		fprintf(stderr, " %s", table[t->recent[i % RECENT_CALLS]]->name);
 	fprintf(stderr, "\n");
 }
 
@@ -343,50 +353,73 @@ void print_recent_calls(void)
 // call OpenGL after it lets go of its context (Portal and Half-Life 2 on quit).
 extern void m32_gl_invalidate_state_cache(void);
 static _Atomic(CGLContextObj) gl_last_context;
-static __thread int gl_thread_has_ctx;
 void gl_note_context(void *c)
 {
 	if (c == atomic_load(&gl_last_context)) return;
+	m32_gl_ring_flush();
 	m32_gl_invalidate_state_cache();
 	if (c) CGLRetainContext(c);
 	CGLContextObj old = atomic_exchange(&gl_last_context, (CGLContextObj)c);
 	if (old) CGLReleaseContext(old);
 }
-static void gl_adopt_context(const char *name)
+static void gl_adopt_context(const char *name, struct hthread *t)
 {
 	static int said;
 	if (!said++) LOG("%s with no current OpenGL context: using the last one made current\n", name);
 	CGLSetCurrentContext(atomic_load(&gl_last_context));
-	gl_thread_has_ctx = 1;
+	t->gl_ctx = 1;
 }
 
-extern int m32_gl_batch_pending;
 extern int m32_telltale_mode;
-extern void m32_gl_flush_batch(void);
+
+void hfn_call(struct hfn *h, uint32_t *args, struct hres *r)
+{
+	if (__builtin_expect(h->kind == 'R', 1)) { ((rawfn)h->fn)(args, r); return; }	// (no jump table: 5 ns)
+	switch (h->kind) {
+	case 'G': call_generic(h, args, r); break;
+	case 'M': call_missing(h, args, r); break;
+	case 'C': ((void (*)(struct hfn *, uint32_t *, struct hres *))h->fn)(h, args, r); break;
+	default: die("bad host entry %s", h->name);
+	}
+}
+
+// An OpenGL call, or any call while OpenGL commands of this thread may be waiting
+// in the ring (gl_ring.c). They run first.
+static __attribute__((noinline)) void gl_call(struct hfn *h, struct hthread *t, uint32_t *args, struct hres *r)
+{
+	int armed = glr_armed(t);
+	if (armed) glr_flush();
+	else {
+		if (!(m32_telltale_mode && t->gl_ctx) && atomic_load_explicit(&gl_last_context, memory_order_relaxed)) {
+			if (CGLGetCurrentContext()) {
+				if (m32_telltale_mode) t->gl_ctx = 1;
+			} else {
+				gl_adopt_context(h->name, t);
+			}
+		}
+		if (glr_on) armed = glr_enter(t);
+	}
+	if (m32_gl_batch_pending && h->gl && !h->batch_ok) m32_gl_flush_batch();
+	if (h->track && glr_on) glr_track(h, args, armed);
+	if (armed && !h->leaf) {
+		glr_disarm(t);
+		hfn_call(h, args, r);
+		glr_rearm(t);
+		return;
+	}
+	hfn_call(h, args, r);
+	if (armed && h->track) glr_after(h, t);
+}
 
 void hostcall_dispatch(uint32_t idx, uint32_t *args, struct hres *r)
 {
 	struct hfn *h = table[idx];
-	if (__builtin_expect(h->gl && !(m32_telltale_mode && gl_thread_has_ctx) && atomic_load_explicit(&gl_last_context, memory_order_relaxed), 0)) {
-		if (CGLGetCurrentContext()) {
-			if (m32_telltale_mode) gl_thread_has_ctx = 1;
-		} else {
-			gl_adopt_context(h->name);
-		}
-	}
-	if (__builtin_expect(m32_gl_batch_pending && h->gl && !h->batch_ok, 0)) {
-		m32_gl_flush_batch();
-	}
-	_Static_assert((RING & (RING - 1)) == 0, "RING must be a power of two");
-	ring[ring_n++ & (RING - 1)] = idx;
+	struct hthread *t = hthread();
+	_Static_assert((RECENT_CALLS & (RECENT_CALLS - 1)) == 0, "RECENT_CALLS must be a power of two");
+	t->recent[t->calls++ & (RECENT_CALLS - 1)] = idx;
 	if (__builtin_expect(trace_calls, 0) && trace_match(h->name)) fprintf(stderr, "[call] %s\n", h->name);
-	switch (h->kind) {
-	case 'G': call_generic(h, args, r); break;
-	case 'R': ((rawfn)h->fn)(args, r); break;
-	case 'M': cur_idx = idx; call_missing(args, r); break;
-	case 'C': ((void (*)(struct hfn *, uint32_t *, struct hres *))h->fn)(h, args, r); break;
-	default: die("bad host entry %s", h->name);
-	}
+	if (h->gl || glr_armed(t)) gl_call(h, t, args, r);
+	else hfn_call(h, args, r);
 }
 
 void thunks_init(void)
@@ -420,4 +453,7 @@ void thunks_init(void)
 	thunks_tbmedia_init();
 	thunks_tbapp_init();
 	thunks_tbmovieview_init();
+	cpu_fast_init(bind_fast);
+	glr_init(bind_fast);
+	gl_metal_init();
 }

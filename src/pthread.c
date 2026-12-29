@@ -1,8 +1,9 @@
 // pthreads for the guest. i386 sizes: mutex 44, cond 28, mutexattr 12,
 // condattr 8, attr 40 bytes; pthread_t and pthread_key_t are 4 bytes.
-// Guest mutex/cond objects keep their signature word and hold a pointer to
+// Guest cond and rwlock objects keep their signature word and hold a pointer to
 // a real host object at offset 8, made on first use, so statically
-// initialized objects (PTHREAD_MUTEX_INITIALIZER) work too.
+// initialized objects (PTHREAD_COND_INITIALIZER) work too. Mutexes are all in
+// guest memory, so that tramp.s can take and release them in 32-bit code.
 #include "thunks.h"
 #include <string.h>
 #include <pthread.h>
@@ -14,6 +15,8 @@
 #include <dispatch/dispatch.h>
 #include <mach/mach.h>
 
+int fast_mutex = 1;	// 0: a host mutex behind every guest mutex (MAC32_FAST_MUTEX=0)
+
 #define OUR_MUTEX_SIG 0x4d334d58	// "XM3M"
 #define OUR_COND_SIG  0x4d334358
 #define SIG_MUTEX_INIT     0x32AAABA7
@@ -22,6 +25,196 @@
 
 static pthread_mutex_t create_lock = PTHREAD_MUTEX_INITIALIZER;
 
+// ---- mutexes in guest memory -------------------------------------------------
+// [signature][state][count]. The signature is the system's own for a statically
+// initialized mutex and says the type, so such a mutex is ready as it is.
+//   state: 0 free, else the holder, + WAITERS if threads may sleep on it. The holder is
+//          its pthread_t (a multiple of 16), or HELD for a normal mutex: nobody
+//          asks who holds one, and that saves finding out.
+//   count: how many times more the holder of a recursive mutex has taken it.
+// A thread that has slept takes the lock with WAITERS set, since others may still
+// sleep. So whoever unlocks wakes the next one, and none is forgotten. After the
+// store that frees the lock nothing touches the mutex (waking goes by address only):
+// the next holder may destroy it and free its memory at once.
+#define M_STATE 1
+#define M_COUNT 2
+#define WAITERS 1u
+#define HELD    2u
+#define SPINS   100	// about 1 us, less than going to sleep and being woken costs
+
+// what libc++ waits with: sleep while *addr == value; wake one that sleeps on addr
+extern int __ulock_wait(uint32_t op, void *addr, uint64_t value, uint32_t timeout_us);
+extern int __ulock_wake(uint32_t op, void *addr, uint64_t wake_value);
+#define UL_COMPARE_AND_WAIT 1
+#define ULF_NO_ERRNO 0x01000000
+
+static _Atomic uint32_t *mutex_state(uint32_t *w) { return (_Atomic uint32_t *)&w[M_STATE]; }
+
+static void mutex_setup(uint32_t *w, int type)
+{
+	memset(w, 0, 44);
+	atomic_thread_fence(memory_order_release);
+	w[0] = type == PTHREAD_MUTEX_RECURSIVE ? SIG_MUTEX_RECURSE
+	     : type == PTHREAD_MUTEX_ERRORCHECK ? SIG_MUTEX_ERRCHK : SIG_MUTEX_INIT;
+}
+static int mutex_ready(uint32_t sig) { return sig == SIG_MUTEX_INIT || sig == SIG_MUTEX_RECURSE || sig == SIG_MUTEX_ERRCHK; }
+static uint32_t *guest_mutex(g32 g)
+{
+	uint32_t *w = G2H(g);
+	if (mutex_ready(w[0])) return w;
+	pthread_mutex_lock(&create_lock);	// never initialized, or destroyed: programs do that
+	if (!mutex_ready(w[0])) mutex_setup(w, PTHREAD_MUTEX_NORMAL);
+	pthread_mutex_unlock(&create_lock);
+	return w;
+}
+static uint32_t mutex_me(const uint32_t *w) { return w[0] == SIG_MUTEX_INIT ? HELD : guest_self(); }
+
+static int mutex_lock(uint32_t *w, int try)
+{
+	_Atomic uint32_t *st = mutex_state(w);
+	uint32_t me = mutex_me(w), s = 0;
+	if (atomic_compare_exchange_strong(st, &s, me)) return 0;
+	if (me != HELD && (s & ~WAITERS) == me) {
+		if (w[0] == SIG_MUTEX_RECURSE) { w[M_COUNT]++; return 0; }
+		return try ? EBUSY : EDEADLK;
+	}
+	if (try) return EBUSY;
+	for (int i = 0; i < SPINS && !(s & WAITERS); i++) {
+		__builtin_ia32_pause();
+		s = atomic_load_explicit(st, memory_order_relaxed);
+		if (!s && atomic_compare_exchange_strong(st, &s, me)) return 0;
+	}
+	for (;;) {
+		if (!s) {
+			if (atomic_compare_exchange_strong(st, &s, me | WAITERS)) return 0;
+		} else if (s & WAITERS || atomic_compare_exchange_strong(st, &s, s | WAITERS)) {
+			int rc = __ulock_wait(UL_COMPARE_AND_WAIT | ULF_NO_ERRNO, st, s | WAITERS, 0);
+			if (rc == -EINVAL) usleep(50);		// (a misaligned mutex)
+			s = atomic_load(st);
+		}
+	}
+}
+static int mutex_unlock(uint32_t *w)
+{
+	_Atomic uint32_t *st = mutex_state(w);
+	if (w[0] != SIG_MUTEX_INIT) {
+		if ((atomic_load(st) & ~WAITERS) != guest_self()) return EPERM;
+		if (w[M_COUNT]) { w[M_COUNT]--; return 0; }
+	}
+	if (atomic_exchange(st, 0) & WAITERS) __ulock_wake(UL_COMPARE_AND_WAIT | ULF_NO_ERRNO, st, 0);
+	return 0;
+}
+
+static void t_mutex_init(uint32_t *args, struct hres *r)
+{
+	mutex_setup(G2H(A(0)), A(1) ? (int)((uint32_t *)G2H(A(1)))[1] : PTHREAD_MUTEX_NORMAL);
+	RET(0);
+}
+static void t_mutex_destroy(uint32_t *args, struct hres *r) { memset(G2H(A(0)), 0, 44); RET(0); }
+static void t_mutex_lock(uint32_t *args, struct hres *r) { RET(mutex_lock(guest_mutex(A(0)), 0)); }
+static void t_mutex_trylock(uint32_t *args, struct hres *r) { RET(mutex_lock(guest_mutex(A(0)), 1)); }
+static void t_mutex_unlock(uint32_t *args, struct hres *r) { RET(mutex_unlock(guest_mutex(A(0)))); }
+
+// ---- condition variables for them ----------------------------------------------
+// [signature][waiters][pointer to struct hcond]. A thread that waits takes c->lk
+// before it unlocks the guest mutex, and gives it up only by going to sleep. A signal
+// takes c->lk too, so one sent once the mutex is free finds the thread asleep.
+// waiters lets tramp.s skip a signal that nobody waits for. A thread adds itself
+// while it holds the guest mutex, so who changes the condition under the mutex and
+// then signals sees it.
+struct hcond {
+	pthread_mutex_t lk;
+	pthread_cond_t c;
+	uint32_t *w;		// the guest object, NULL once destroyed
+	int refs;		// it, and each thread inside pthread_cond_wait
+};
+static struct hcond *guest_cond(g32 g)
+{
+	uint32_t *w = G2H(g);
+	uint64_t hp;
+	if (w[0] != OUR_COND_SIG) {
+		pthread_mutex_lock(&create_lock);
+		if (w[0] != OUR_COND_SIG) {
+			struct hcond *c = calloc(1, sizeof *c);
+			if (!c) die("no memory for a condition variable");
+			pthread_mutex_init(&c->lk, NULL);
+			pthread_cond_init(&c->c, NULL);
+			c->w = w;
+			c->refs = 1;
+			hp = (uint64_t)(uintptr_t)c;
+			memcpy(&w[2], &hp, 8);
+			w[1] = 0;
+			atomic_thread_fence(memory_order_release);
+			w[0] = OUR_COND_SIG;
+		}
+		pthread_mutex_unlock(&create_lock);
+	}
+	memcpy(&hp, &w[2], 8);
+	return (struct hcond *)(uintptr_t)hp;
+}
+static void cond_release(struct hcond *c)		// with c->lk held
+{
+	int last = !--c->refs;
+	pthread_mutex_unlock(&c->lk);
+	if (!last) return;
+	pthread_cond_destroy(&c->c);
+	pthread_mutex_destroy(&c->lk);
+	free(c);
+}
+static void g_cond_init(uint32_t *args, struct hres *r) { memset(G2H(A(0)), 0, 28); guest_cond(A(0)); RET(0); }
+static void g_cond_destroy(uint32_t *args, struct hres *r)
+{
+	uint32_t *w = G2H(A(0));
+	if (w[0] == OUR_COND_SIG) {
+		struct hcond *c = guest_cond(A(0));
+		pthread_mutex_lock(&c->lk);
+		c->w = NULL;
+		cond_release(c);
+	}
+	memset(w, 0, 28);
+	RET(0);
+}
+static void g_cond_wake(g32 g, int all)
+{
+	struct hcond *c = guest_cond(g);
+	pthread_mutex_lock(&c->lk);
+	if (all) pthread_cond_broadcast(&c->c);
+	else pthread_cond_signal(&c->c);
+	pthread_mutex_unlock(&c->lk);
+}
+static void g_cond_signal(uint32_t *args, struct hres *r) { g_cond_wake(A(0), 0); RET(0); }
+static void g_cond_broadcast(uint32_t *args, struct hres *r) { g_cond_wake(A(0), 1); RET(0); }
+
+struct cwait { struct hcond *c; uint32_t *m; };
+static void cond_wait_end(void *p)			// also if the thread is cancelled
+{
+	struct cwait *cw = p;
+	uint32_t *w = cw->c->w;
+	uint64_t hp;
+	if (w && w[0] == OUR_COND_SIG && (memcpy(&hp, &w[2], 8), hp) == (uintptr_t)cw->c) w[1]--;	// (its memory may be freed without a destroy)
+	cond_release(cw->c);
+	mutex_lock(cw->m, 0);
+}
+static int g_cond_sleep(g32 cond, g32 mutex, const struct timespec *until)
+{
+	struct cwait cw = { guest_cond(cond), guest_mutex(mutex) };
+	struct hcond *c = cw.c;
+	pthread_mutex_lock(&c->lk);
+	c->refs++;
+	c->w[1]++;
+	int rc = mutex_unlock(cw.m);
+	if (rc) {				// not this thread's
+		c->w[1]--;
+		cond_release(c);
+		return rc;
+	}
+	pthread_cleanup_push(cond_wait_end, &cw);
+	rc = until ? pthread_cond_timedwait(&c->c, &c->lk, until) : pthread_cond_wait(&c->c, &c->lk);
+	pthread_cleanup_pop(1);
+	return rc;
+}
+
+// ---- a host mutex behind each guest mutex (MAC32_FAST_MUTEX=0) -----------------
 static pthread_mutex_t *host_mutex(g32 g, int type_if_new)
 {
 	uint32_t *w = G2H(g);
@@ -49,7 +242,7 @@ static pthread_mutex_t *host_mutex(g32 g, int type_if_new)
 	return (pthread_mutex_t *)(uintptr_t)hp;
 }
 
-static void t_mutex_init(uint32_t *args, struct hres *r)
+static void h_mutex_init(uint32_t *args, struct hres *r)
 {
 	uint32_t *w = G2H(A(0));
 	int type = PTHREAD_MUTEX_NORMAL;
@@ -58,7 +251,7 @@ static void t_mutex_init(uint32_t *args, struct hres *r)
 	host_mutex(A(0), type);
 	RET(0);
 }
-static void t_mutex_destroy(uint32_t *args, struct hres *r)
+static void h_mutex_destroy(uint32_t *args, struct hres *r)
 {
 	uint32_t *w = G2H(A(0));
 	uint64_t hp;
@@ -70,9 +263,9 @@ static void t_mutex_destroy(uint32_t *args, struct hres *r)
 	memset(w, 0, 44);
 	RET(0);
 }
-static void t_mutex_lock(uint32_t *args, struct hres *r) { RET(pthread_mutex_lock(host_mutex(A(0), -1))); }
-static void t_mutex_trylock(uint32_t *args, struct hres *r) { RET(pthread_mutex_trylock(host_mutex(A(0), -1))); }
-static void t_mutex_unlock(uint32_t *args, struct hres *r) { RET(pthread_mutex_unlock(host_mutex(A(0), -1))); }
+static void h_mutex_lock(uint32_t *args, struct hres *r) { RET(pthread_mutex_lock(host_mutex(A(0), -1))); }
+static void h_mutex_trylock(uint32_t *args, struct hres *r) { RET(pthread_mutex_trylock(host_mutex(A(0), -1))); }
+static void h_mutex_unlock(uint32_t *args, struct hres *r) { RET(pthread_mutex_unlock(host_mutex(A(0), -1))); }
 
 // mutexattr: [sig][type][pshared]
 static void t_mutexattr_init(uint32_t *args, struct hres *r) { uint32_t *w = G2H(A(0)); w[0] = 0x4d544154; w[1] = PTHREAD_MUTEX_NORMAL; w[2] = 0; RET(0); }
@@ -100,8 +293,8 @@ static pthread_cond_t *host_cond(g32 g)
 	pthread_mutex_unlock(&create_lock);
 	return (pthread_cond_t *)(uintptr_t)hp;
 }
-static void t_cond_init(uint32_t *args, struct hres *r) { memset(G2H(A(0)), 0, 28); host_cond(A(0)); RET(0); }
-static void t_cond_destroy(uint32_t *args, struct hres *r)
+static void h_cond_init(uint32_t *args, struct hres *r) { memset(G2H(A(0)), 0, 28); host_cond(A(0)); RET(0); }
+static void h_cond_destroy(uint32_t *args, struct hres *r)
 {
 	uint32_t *w = G2H(A(0));
 	uint64_t hp;
@@ -151,12 +344,13 @@ static void note_wait(uint32_t *args, int on)
 	}
 	if (on && free_i >= 0) waits[free_i] = (typeof(waits[0])){ me, args[-1], args[-3] };
 }
-static void t_cond_signal(uint32_t *args, struct hres *r) { RET(pthread_cond_signal(host_cond(A(0)))); }
-static void t_cond_broadcast(uint32_t *args, struct hres *r) { RET(pthread_cond_broadcast(host_cond(A(0)))); }
+static void h_cond_signal(uint32_t *args, struct hres *r) { RET(pthread_cond_signal(host_cond(A(0)))); }
+static void h_cond_broadcast(uint32_t *args, struct hres *r) { RET(pthread_cond_broadcast(host_cond(A(0)))); }
 static void t_cond_wait(uint32_t *args, struct hres *r)
 {
 	note_wait(args, 1);
-	RET(pthread_cond_wait(host_cond(A(0)), host_mutex(A(1), -1)));
+	RET(fast_mutex ? g_cond_sleep(A(0), A(1), NULL)
+		       : pthread_cond_wait(host_cond(A(0)), host_mutex(A(1), -1)));
 	note_wait(args, 0);
 }
 static void t_cond_timedwait(uint32_t *args, struct hres *r)
@@ -164,7 +358,8 @@ static void t_cond_timedwait(uint32_t *args, struct hres *r)
 	int32_t *g = G2H(A(2));
 	struct timespec ts = { g[0], g[1] };
 	note_wait(args, 1);
-	RET(pthread_cond_timedwait(host_cond(A(0)), host_mutex(A(1), -1), &ts));
+	RET(fast_mutex ? g_cond_sleep(A(0), A(1), &ts)
+		       : pthread_cond_timedwait(host_cond(A(0)), host_mutex(A(1), -1), &ts));
 	note_wait(args, 0);
 }
 static void t_condattr_init(uint32_t *args, struct hres *r) { memset(G2H(A(0)), 0, 8); RET(0); }
@@ -173,7 +368,6 @@ static void t_condattr_destroy(uint32_t *args, struct hres *r) { (void)args; RET
 // ---- threads ---------------------------------------------------------------
 // Guest pthread_t is a pointer to this 16-byte guest record.
 struct gthread { uint64_t host; uint32_t retval; g32 fn; };	// fn: start routine, for logs
-static __thread g32 self_rec;
 static __thread jmp_buf *exit_jb;
 static __thread uint32_t exit_value;
 
@@ -182,6 +376,12 @@ static g32 thread_record(pthread_t t)
 	g32 g = gcalloc(1, sizeof(struct gthread));
 	((struct gthread *)G2H(g))->host = (uint64_t)(uintptr_t)t;
 	return g;
+}
+g32 guest_self(void)
+{
+	struct hthread *t = hthread();
+	if (!t->self) t->self = thread_record(pthread_self());
+	return t->self;
 }
 static pthread_t rec_host(g32 g) { return (pthread_t)(uintptr_t)((struct gthread *)G2H(g))->host; }
 
@@ -196,8 +396,8 @@ static void *thread_main(void *p)
 	struct start s = *(struct start *)p;
 	free(p);
 	if (s.go) dispatch_semaphore_wait(s.go, DISPATCH_TIME_FOREVER);
+	hthread()->self = s.rec;
 	cpu_thread_init(s.stack);
-	self_rec = s.rec;
 	jmp_buf jb;
 	uint64_t tsd = cpu_tsd_get();
 	if (_setjmp(jb)) {		// the guest called pthread_exit
@@ -320,8 +520,7 @@ static void t_detach(uint32_t *args, struct hres *r) { RET(pthread_detach(rec_ho
 static void t_self(uint32_t *args, struct hres *r)
 {
 	(void)args;
-	if (!self_rec) self_rec = thread_record(pthread_self());
-	RET(self_rec);
+	RET(guest_self());
 }
 static void t_equal(uint32_t *args, struct hres *r) { RET(A(0) == A(1) || (A(0) && A(1) && rec_host(A(0)) == rec_host(A(1)))); }	// 0 = "no thread" (NSPR)
 static void t_kill(uint32_t *args, struct hres *r) { RET(pthread_kill(rec_host(A(0)), (int)A(1))); }
@@ -414,14 +613,9 @@ static struct hfn pth[] = {
 	R("_pthread_exit", thunk_pthread_exit), R("_pthread_exit$UNIX2003", thunk_pthread_exit),
 	R("_pthread_cancel", t_cancel), R("_pthread_cancel$UNIX2003", t_cancel),
 	R("_pthread_setcanceltype", t_setcanceltype), R("_pthread_setcanceltype$UNIX2003", t_setcanceltype),
-	R("_pthread_mutex_init", t_mutex_init), R("_pthread_mutex_destroy", t_mutex_destroy),
-	R("_pthread_mutex_lock", t_mutex_lock), R("_pthread_mutex_trylock", t_mutex_trylock),
-	R("_pthread_mutex_unlock", t_mutex_unlock),
 	R("_pthread_mutexattr_init", t_mutexattr_init), R("_pthread_mutexattr_destroy", t_mutexattr_destroy),
 	R("_pthread_mutexattr_settype", t_mutexattr_settype), R("_pthread_mutexattr_gettype", t_mutexattr_gettype),
 	R("_pthread_mutexattr_setpshared", t_mutexattr_setpshared),
-	R("_pthread_cond_init", t_cond_init), R("_pthread_cond_destroy", t_cond_destroy),
-	R("_pthread_cond_signal", t_cond_signal), R("_pthread_cond_broadcast", t_cond_broadcast),
 	R("_pthread_cond_wait", t_cond_wait), R("_pthread_cond_timedwait", t_cond_timedwait),
 	R("_pthread_condattr_init", t_condattr_init), R("_pthread_condattr_destroy", t_condattr_destroy),
 	R("_pthread_attr_init", t_attr_init), R("_pthread_attr_destroy", t_attr_destroy),
@@ -444,4 +638,25 @@ static struct hfn pth[] = {
 	R("_pthread_yield_np", t_yield), R("_sched_yield", t_yield),
 };
 
-void thunks_pthread_init(void) { REGISTER(pth); }
+static struct hfn guest_locks[] = {
+	R("_pthread_mutex_init", t_mutex_init), R("_pthread_mutex_destroy", t_mutex_destroy),
+	R("_pthread_mutex_lock", t_mutex_lock), R("_pthread_mutex_trylock", t_mutex_trylock),
+	R("_pthread_mutex_unlock", t_mutex_unlock),
+	R("_pthread_cond_init", g_cond_init), R("_pthread_cond_destroy", g_cond_destroy),
+	R("_pthread_cond_signal", g_cond_signal), R("_pthread_cond_broadcast", g_cond_broadcast),
+}, host_locks[] = {
+	R("_pthread_mutex_init", h_mutex_init), R("_pthread_mutex_destroy", h_mutex_destroy),
+	R("_pthread_mutex_lock", h_mutex_lock), R("_pthread_mutex_trylock", h_mutex_trylock),
+	R("_pthread_mutex_unlock", h_mutex_unlock),
+	R("_pthread_cond_init", h_cond_init), R("_pthread_cond_destroy", h_cond_destroy),
+	R("_pthread_cond_signal", h_cond_signal), R("_pthread_cond_broadcast", h_cond_broadcast),
+};
+
+void thunks_pthread_init(void)
+{
+	REGISTER(pth);
+	const char *e = getenv("MAC32_FAST_MUTEX");
+	fast_mutex = !(e && !atoi(e));
+	if (fast_mutex) REGISTER(guest_locks);
+	else REGISTER(host_locks);
+}

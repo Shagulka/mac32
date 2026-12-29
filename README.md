@@ -203,6 +203,9 @@ once, answers 0 and goes on.
 | `MAC32_JOINLOG=1` | Log thread joins and where a stuck thread waits |
 | `MAC32_HEAPCHECK=1` | Poison freed blocks to catch writes after free |
 | `MAC32_NSAPP_GUESS=0` | Do not switch NSApp to an NSApplication subclass just because a library defines one (use when a game's window events act oddly) |
+| `MAC32_GL_RING=0` | Send every OpenGL call to the host by itself instead of in batches (to tell a batching bug from another) |
+| `MAC32_GL_METAL=1` | Translate Telltale OpenGL 2.1 commands directly to Metal without Apple GLEngine |
+| `MAC32_FAST_MUTEX=0` | Use a host mutex for every guest mutex instead of 32-bit code (to tell a locking bug from another) |
 | `MAC32_QUICKTIME=folder` | Use Apple's [QuickTime 7](#quicktime-7) from this folder, the one that holds its `System/Library` |
 | `MAC32_MISSING=log` | Log each unsupported function once, answer 0 and go on, to list what a program needs. The program may then misbehave. |
 | `MAC32_NOPATCH=1` | Turn the game patches off (to tell a loader bug from a patch bug) |

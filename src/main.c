@@ -10,6 +10,7 @@
 #include <time.h>
 #include <sys/mman.h>
 #include <mach-o/dyld.h>
+#include <crt_externs.h>
 #include <CoreFoundation/CoreFoundation.h>
 
 int verbose;
@@ -265,15 +266,37 @@ int main(int argc, char **argv)
 	}
 	if (i >= argc) die("usage: mac32 [-v] [-t] [-L dir] program-or-App.app [args...]");
 
+	// Strip mac32's own path and flags from host argc/argv BEFORE any
+	// CoreFoundation/Foundation/AppKit call (set_guest_bundle, NSApplication),
+	// otherwise NSApplication treats argv[1] (the guest .app path) as a
+	// document to open and sends application:openFile: to the guest delegate.
+	static char bundle_path[PATH_MAX];
+	static char exe[PATH_MAX];
+	snprintf(bundle_path, sizeof bundle_path, "%s", argv[i]);
+	{
+		int *hargc = _NSGetArgc();
+		char ***hargv = _NSGetArgv();
+		if (hargc && hargv && *hargv) {
+			int n = argc - i;
+			for (int k = 0; k < n; k++) (*hargv)[k] = argv[i + k];
+			(*hargv)[n] = NULL;
+			*hargc = n;
+		}
+	}
+	int gargc = argc - i;
+	char **gargv = argv;	// shifted in place above (or points to guest args if hargv != argv)
+	if (gargv != *_NSGetArgv()) gargv = argv + i;
+
 	// an .app bundle: run its CFBundleExecutable, look for libraries in its
 	// Frameworks folder, and make it the guest's main bundle
-	static char exe[PATH_MAX];
-	if (bundle_executable(argv[i], exe, sizeof exe)) {
-		set_guest_bundle(argv[i]);
-		argv[i] = exe;
+	if (bundle_executable(bundle_path, exe, sizeof exe)) {
+		gargv[0] = exe;
+		char ***hargv = _NSGetArgv();
+		if (hargv && *hargv) (*hargv)[0] = exe;
+		set_guest_bundle(bundle_path);
 	}
 	char dir[PATH_MAX];
-	snprintf(dir, sizeof dir, "%s", argv[i]);
+	snprintf(dir, sizeof dir, "%s", gargv[0]);
 	char *slash = strrchr(dir, '/');
 	if (slash) {
 		*slash = 0;
@@ -283,12 +306,14 @@ int main(int argc, char **argv)
 		macho_add_search_dir(dir);
 	}
 
-	setup_process(argc - i, argv + i);
-	struct image *img = macho_load(argv[i]);
-	if (!img) die("cannot load %s", argv[i]);
+	extern void set_guest_process_args(int argc, char **argv);
+	set_guest_process_args(gargc, gargv);
+	setup_process(gargc, gargv);
+	struct image *img = macho_load(gargv[0]);
+	if (!img) die("cannot load %s", gargv[0]);
 	low_exe_placed(0);	// a position-independent program: nothing is fixed below EXE_ZONE
 	g32 entry = macho_entry(img), mainfn = macho_main(img);
-	if (!entry && !mainfn) die("%s has no entry point", argv[i]);
+	if (!entry && !mainfn) die("%s has no entry point", gargv[0]);
 	// dyld fills in the crt1 globals an executable defines
 	g32 a;
 	if ((a = macho_sym(img, "_NXArgc"))) *(int32_t *)G2H(a) = g_argc;

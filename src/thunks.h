@@ -13,8 +13,11 @@ struct hfn {
 	const void *ctx;	// C: closure data for fn(h, args, r)
 	g32 addr;		// stub or data address once bound
 	uint32_t idx;
+	g32 fast;		// 32-bit code that answers the call itself (tramp.s), or 0
 	uint8_t gl;		// an OpenGL/GLU call: needs a current context
 	uint8_t batch_ok;	// GL call handled by the micro-draw batcher without auto-flush
+	uint8_t leaf;		// never runs guest code, changes the GL context or presents
+	uint8_t track;		// gl_ring.c: what the call does to the state it follows
 };
 
 #define G(n, f, s) { .name = n, .kind = 'G', .fn = (void *)(f), .sig = s }
@@ -25,6 +28,31 @@ void thunk_register(struct hfn *list, size_t n);
 void thunk_override(struct hfn *list, size_t n);	// replaces entries of the same name
 void gl_note_context(void *cgl);		// remember the context the program made current
 g32 hfn_stub(struct hfn *f);				// a stub for a dynamically made entry
+struct hfn *thunk_find(const char *name);
+void thunk_each(void (*fn)(struct hfn *f));
+void hfn_call(struct hfn *h, uint32_t *args, struct hres *r);
+extern int trace_calls;
+
+// gl_ring.c: OpenGL calls that wait in guest memory
+#define GLR_ARMED ((uintptr_t)1)
+extern int glr_on;
+extern _Atomic(uintptr_t) glr_state;
+static inline int glr_armed(struct hthread *t)	// this thread's calls may be waiting
+{
+	return __c11_atomic_load(&glr_state, __ATOMIC_RELAXED) == ((uintptr_t)t | GLR_ARMED);
+}
+void glr_init(g32 (*bind)(const char *name, g32 fast));
+int glr_enter(struct hthread *t);
+void glr_flush(void);					// only if armed
+void glr_disarm(struct hthread *t);
+void glr_rearm(struct hthread *t);
+void glr_track(struct hfn *h, uint32_t *args, int armed);
+void glr_after(struct hfn *h, struct hthread *t);
+void glr_thread_end(struct hthread *t);
+void m32_gl_ring_flush(void);				// from any thread, at any time
+int m32_gl_in_dlist(void);				// gl_special.c
+extern int m32_gl_batch_pending;
+void m32_gl_flush_batch(void);
 #define OVERRIDE(list) thunk_override(list, sizeof list / sizeof list[0])
 #define REGISTER(list) thunk_register(list, sizeof list / sizeof list[0])
 
