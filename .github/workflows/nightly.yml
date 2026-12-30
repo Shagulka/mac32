@@ -1,0 +1,177 @@
+# Build a ready-to-use Mac32.app nightly release on a daily schedule (or on
+# demand via Actions > Nightly > Run workflow).
+#
+# Updates the rolling `nightly` prerelease only when new commits have landed
+# since the previous nightly build (unless forced via workflow_dispatch).
+name: Nightly
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Build even if there are no new commits since the last nightly"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nightly
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.check.outputs.should_build }}
+    steps:
+      - name: Check for new commits since last nightly
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.force }}" = "true" ]; then
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            echo "Manual forced run: building nightly."
+            exit 0
+          fi
+          last_sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/nightly" --jq '.object.sha' 2>/dev/null || true)
+          echo "Current HEAD: $GITHUB_SHA"
+          echo "Last nightly: ${last_sha:-<none>}"
+          if [ "$last_sha" = "$GITHUB_SHA" ]; then
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            echo "No new commits since last nightly; skipping."
+          else
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: check
+    if: needs.check.outputs.should_build == 'true'
+    runs-on: macos-26
+    env:
+      LLVM: ${{ github.workspace }}/.deps/llvm-project
+      CCTOOLS: ${{ github.workspace }}/.deps/cctools-port
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      date: ${{ steps.version.outputs.date }}
+      short_sha: ${{ steps.version.outputs.short_sha }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Pick the nightly version
+        id: version
+        run: |
+          d=$(date -u +%Y%m%d)
+          sha=$(git rev-parse --short HEAD)
+          v="nightly-$d-$sha"
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "date=$d" >> "$GITHUB_OUTPUT"
+          echo "short_sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "Building mac32 $v"
+
+      - name: Cache the LLVM sources
+        uses: actions/cache@v6
+        with:
+          path: .deps/llvm-project
+          key: llvm-17.0.6-runtimes-${{ hashFiles('tools/get-llvm.sh') }}
+
+      - name: Cache ld64 (cctools-port)
+        uses: actions/cache@v6
+        with:
+          path: .deps/cctools-port
+          key: ld64-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/get-ld64.sh') }}
+
+      - name: Fetch the LLVM sources
+        run: tools/get-llvm.sh
+
+      - name: Build a linker for 32-bit code if Xcode's has lost it
+        run: tools/get-ld64.sh
+
+      - name: Build
+        run: make -j"$(sysctl -n hw.ncpu)" VERSION=${{ steps.version.outputs.version }}
+
+      # mac32 is x86_64 code; arm64 runners need Rosetta 2 to run it
+      - name: Install Rosetta 2
+        run: arch -x86_64 /usr/bin/true 2>/dev/null || softwareupdate --install-rosetta --agree-to-license
+
+      - name: Self-test
+        run: Mac32.app/Contents/Resources/mac32 selftest
+
+      - name: Package
+        run: |
+          v="${{ steps.version.outputs.version }}"
+          make dist VERSION="$v"
+          cp "dist/mac32-$v-macos.zip" dist/mac32-nightly-macos.zip
+          (cd dist && shasum -a 256 mac32-nightly-macos.zip > mac32-nightly-macos.zip.sha256)
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: mac32-${{ steps.version.outputs.version }}-macos
+          path: |
+            dist/*.zip
+            dist/*.sha256
+          retention-days: 14
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: mac32-${{ needs.build.outputs.version }}-macos
+          path: dist
+
+      - name: Publish the rolling nightly release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+          SHORT_SHA: ${{ needs.build.outputs.short_sha }}
+          BUILD_DATE: ${{ needs.build.outputs.date }}
+        run: |
+          cat > notes.md <<EOF
+          Automated nightly build of \`mac32\` from commit [\`$SHORT_SHA\`](https://github.com/$GITHUB_REPOSITORY/commit/$GITHUB_SHA) ($BUILD_DATE UTC).
+
+          ## Install
+
+          1. Download \`mac32-nightly-macos.zip\` (or \`mac32-$VERSION-macos.zip\`) and unzip it.
+          2. Move \`Mac32.app\` to Applications.
+          3. The app is ad-hoc signed (not notarized), so macOS may block it the first time.
+             Right-click \`Mac32.app\` and choose Open, or run:
+             \`xattr -dr com.apple.quarantine /Applications/Mac32.app\`
+          4. Open \`Mac32.app\` and pick a 32-bit app, or put the \`mac32\` command on your PATH:
+             \`ln -s /Applications/Mac32.app/Contents/Resources/mac32 /usr/local/bin/mac32\`
+
+          Needs an Apple Silicon Mac with Rosetta 2, or an Intel Mac.
+          EOF
+
+          # Point the rolling `nightly` tag to this commit
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/nightly" >/dev/null 2>&1; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/nightly" \
+              -f sha="$GITHUB_SHA" -F force=true >/dev/null
+          else
+            gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" \
+              -f ref="refs/tags/nightly" -f sha="$GITHUB_SHA" >/dev/null
+          fi
+
+          if gh release view nightly --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            # Remove older nightly archives before uploading the fresh build
+            for asset in $(gh release view nightly --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name'); do
+              gh release delete-asset nightly "$asset" --repo "$GITHUB_REPOSITORY" --yes
+            done
+            gh release upload nightly dist/* --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit nightly --repo "$GITHUB_REPOSITORY" \
+              --prerelease \
+              --title "mac32 Nightly ($VERSION)" \
+              --notes-file notes.md
+          else
+            gh release create nightly dist/* \
+              --repo "$GITHUB_REPOSITORY" --prerelease \
+              --title "mac32 Nightly ($VERSION)" \
+              --notes-file notes.md
+          fi
