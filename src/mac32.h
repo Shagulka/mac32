@@ -60,15 +60,19 @@ struct hthread {
 	int gl_ctx;				// has had an OpenGL context current
 	g32 win;				// its guest stack's top 8 MB start here; 0: none
 	g32 self;				// the guest's pthread_t for it, once needed
+	int *guest_errno;			// errno as the program sees it; NULL until it calls __error()
 };
 extern uint64_t hthread_off;
 struct hthread *hthread_new(void);
+int *guest_errno_address(void);
 static inline struct hthread *hthread(void)
 {
 	struct hthread *t;
 	__asm__("movq %%gs:(%1), %0" : "=r"(t) : "r"(hthread_off));
 	return __builtin_expect(t != NULL, 1) ? t : hthread_new();
 }
+void cpu_stack_bounds(g32 *base, uint32_t *size);	// this thread's guest stack
+void cpu_fresh_stack(void);			// zeroed guest stack for main, after the initializers
 uint64_t gcall(g32 fn, int nargs, ...);
 uint64_t cpu_tsd_get(void);				// host stack slot of t_call32; restore it after
 void cpu_tsd_set(uint64_t v);				// a longjmp out of guest code			// call cdecl guest code, 32-bit args
@@ -89,6 +93,7 @@ const char *hostcall_name(uint32_t idx);
 // Each host object gets one small guest block; the same object always maps
 // to the same block. Guest-class instances keep their 32-bit ivars there.
 g32 hobj_wrap(void *h);
+g32 hobj_wrap_block(void *h, uint32_t size, g32 first_word);	// with room for data after the first word
 void *hobj_unwrap(g32 g);
 g32 guest_cstr(const char *s);	// copy into a recycled guest buffer
 
@@ -105,6 +110,8 @@ size_t macho_sym_size(struct image *img, g32 addr);
 int macho_is_main(struct image *img);
 const char *macho_path_of(struct image *img);
 const uint8_t *macho_file_bytes(struct image *img, size_t *n);	// its i386 slice	// local symbols too
+struct image *macho_image_at(g32 a);			// the image with this code
+int macho_image_since(struct image *img, uint32_t before);
 uint32_t macho_image_count(void);			// dyld's image list, main program first
 const char *macho_image_name(uint32_t i);
 g32 macho_image_header(uint32_t i);

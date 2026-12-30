@@ -205,13 +205,12 @@ static void t_NSGetArgv(uint32_t *args, struct hres *r) { (void)args; if (!nsarg
 static void t_NSGetEnviron(uint32_t *args, struct hres *r) { (void)args; if (!nsenviron) { nsenviron = gmalloc(4); init_environ(nsenviron); } RET(nsenviron); }
 static void t_NSGetProgname(uint32_t *args, struct hres *r) { (void)args; if (!nsprogname) { nsprogname = gmalloc(4); init_progname(nsprogname); } RET(nsprogname); }
 
-static g32 errno_slot;
 static void t_error(uint32_t *args, struct hres *r)
 {
 	(void)args;
-	if (!errno_slot) errno_slot = gmalloc(4);	// TODO: per thread
-	*(int32_t *)G2H(errno_slot) = errno;
-	RET(errno_slot);
+	int e = errno, *slot = guest_errno_address();
+	*slot = e;
+	RET(H2G(slot));
 }
 
 static void t_stack_chk_fail(uint32_t *args, struct hres *r)
@@ -327,6 +326,7 @@ static void t_strftime(uint32_t *args, struct hres *r)
 	tm_from_guest(&tm, A(3));
 	RET(strftime(G2H(A(0)), A(1), G2H(A(2)), &tm));
 }
+static void t_strftime_l(uint32_t *args, struct hres *r) { t_strftime(args, r); }	// locale ignored
 static void t_nanosleep(uint32_t *args, struct hres *r)
 {
 	int32_t *g = G2H(A(0));
@@ -387,6 +387,8 @@ static void t_sysctlbyname(uint32_t *args, struct hres *r)
 struct image *macho_dlopen(const char *path);
 g32 macho_dlsym(struct image *img, const char *name);
 static struct image *handles[1024];
+static int opens[1024];		// dlopen calls less dlclose calls
+static char by_dlopen[1024];	// dlopen brought it in: a library the program links to stays
 static uint32_t nhandles = 3;	// 1 and 2 (handles 16, 32): SYS_HANDLE, STEAM_HANDLE
 static char dlerr[512];
 static g32 dlerr_g;
@@ -405,6 +407,7 @@ static void t_dlopen(uint32_t *args, struct hres *r)
 	const char *p = A(0) ? G2H(A(0)) : NULL;
 	if (is_system_path(p) && !macho_is_quicktime(p)) { LOG("dlopen(%s): host library\n", p); RET(SYS_HANDLE); return; }
 	if (p && strstr(p, "steamclient.dylib")) { LOG("dlopen(%s): Steam bridge\n", p); RET(STEAM_HANDLE); return; }
+	uint32_t before = macho_image_count();
 	struct image *img = macho_dlopen(p);
 	if (!img) {
 		snprintf(dlerr, sizeof dlerr, "dlopen(%s): image not found", p ? p : "NULL");
@@ -412,8 +415,10 @@ static void t_dlopen(uint32_t *args, struct hres *r)
 		RET(0);
 		return;
 	}
-	for (uint32_t i = 1; i < nhandles; i++) if (handles[i] == img) { RET(i * 16); return; }
+	for (uint32_t i = 1; i < nhandles; i++) if (handles[i] == img) { opens[i]++; RET(i * 16); return; }
 	handles[nhandles] = img;
+	opens[nhandles] = 1;
+	by_dlopen[nhandles] = (char)macho_image_since(img, before);
 	RET(nhandles++ * 16);
 }
 static void t_dlsym(uint32_t *args, struct hres *r)
@@ -445,7 +450,19 @@ static void t_dlsym(uint32_t *args, struct hres *r)
 	if (!a) snprintf(dlerr, sizeof dlerr, "dlsym: symbol %s not found", nm + 1);
 	RET(a);
 }
-static void t_dlclose(uint32_t *args, struct hres *r) { (void)args; RET(0); }
+// Nothing is unloaded, but see run_guest_atexit.
+static void t_dlclose(uint32_t *args, struct hres *r)
+{
+	uint32_t i = A(0) / 16;
+	if (i > 2 && i < nhandles && !(A(0) % 16) && opens[i] > 0 && !--opens[i]) LOG("dlclose(%s)\n", macho_path_of(handles[i]));
+	RET(0);
+}
+int library_closed(g32 code)	// the program opened the library with this code, and closed it for good
+{
+	struct image *img = macho_image_at(code);
+	for (uint32_t i = 3; img && i < nhandles; i++) if (handles[i] == img) return by_dlopen[i] && !opens[i];
+	return 0;
+}
 static void t_dlerror(uint32_t *args, struct hres *r)
 {
 	(void)args;
@@ -669,8 +686,6 @@ static struct hfn libc[] = {
 	R("___error", t_error),
 	G("_getpid", getpid, "i:"),
 	G("_getuid", getuid, "u:"),
-	G("_raise", raise, "i:i"),
-	G("_kill", kill, "i:ii"),
 	G("_alarm", alarm, "u:u"),
 	G("_usleep", usleep, "i:u"),
 	G("_sleep", sleep, "u:u"),
@@ -681,7 +696,7 @@ static struct hfn libc[] = {
 	G("_srandom", srandom, "v:u"),
 	G("_arc4random", arc4random, "u:"),
 	G("_getpagesize", getpagesize, "i:"),
-	R("_exit", t_exit), R("__exit", t__exit), R("_abort", t_abort),
+	R("_exit", t_exit), R("__exit", t__exit), R("__Exit", t__exit), R("_abort", t_abort),
 	R("___stack_chk_fail", t_stack_chk_fail),
 	D("___stack_chk_guard", 4, init_stack_guard),
 	R("_qsort", t_qsort), R("_bsearch", t_bsearch),
@@ -690,7 +705,7 @@ static struct hfn libc[] = {
 	R("_gmtime", t_gmtime), R("_localtime", t_localtime),
 	R("_gmtime_r", t_gmtime_r), R("_localtime_r", t_localtime_r),
 	R("_mktime", t_mktime), R("_timegm", t_timegm), R("_asctime", t_asctime),
-	R("_strftime", t_strftime), R("_nanosleep", t_nanosleep),
+	R("_strftime", t_strftime), R("_strftime_l$UNIX2003", t_strftime_l), R("_strftime_l", t_strftime_l), R("_nanosleep", t_nanosleep),
 	R("_mach_absolute_time", r_mach_absolute_time),
 	G("_mach_timebase_info", mach_timebase_info, "i:p"),
 	// sysctl

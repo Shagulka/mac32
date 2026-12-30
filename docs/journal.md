@@ -104,6 +104,11 @@ The Walking Dead's menu scene makes 8,700 OpenGL calls a frame. Host calls of it
 render thread went from 12,500 a frame to 3,800, and the thread's CPU time from 6.0
 to 5.5 ms. The frame rate was at the 60 Hz limit before and after.
 
+**errno.** Each thread has its own word above its guest stack, since a program may
+write it through the address `__error()` gave and read it again without a call.
+Once a thread has asked for it, each host call but an OpenGL one starts with that
+value and leaves its own there, and a callback gets it and hands it back.
+
 **Mutexes** (`pthread.c`, stubs in `tramp.s`). A guest mutex is a lock word in guest
 memory, taken and released in 32-bit code when nobody else wants it: 13 ns for
 the pair instead of 184, and 5 for a recursive mutex the thread already has. The
@@ -182,6 +187,11 @@ inlining made that gap vanish.
   varargs, scandir with guest callbacks.
 - `stat` has an old 96-byte layout and a `$INODE64` one, which is 108 bytes on
   i386, not 144: writing 144 smashed the stack.
+- Signals (`src/signals.c`): the host handler writes to a pipe, and a thread calls the
+  program's handler, since the signal may strike in the middle of a call between the
+  two worlds. `raise` and `kill` to itself run the handler at once. Before this, a
+  program that caught `SIGALRM` ended when its timer went off. macOS blocks signals by
+  thread and the host's threads block none, so what the main thread blocks is held back.
 
 ## C++
 
@@ -235,6 +245,16 @@ in edx:eax.
 - Nib outlets: AppKit calls `set<Outlet>:` if the object answers it, else writes
   a host ivar, and never uses KVC. Each guest object ivar without a setter gets
   one. Host classes are made at load, so nibs can create them.
+- `dlclose` unloads nothing. What a library left with `atexit` is dropped at the end
+  if the program had closed that library: by then the libraries it uses may be gone.
+- A main thread that waits on a condition does the window work of other threads
+  meanwhile (`main_sleep` in `pthread.c`), or Portal 2's drawing thread, which sets up
+  the window while the main one waits for it, would hang.
+- Portal 2's main thread fills buffers and textures while the other one draws, and
+  libtogl has no lock for that. `patches/portal2_drawing_thread.c` puts one around the
+  functions that use the device: tickets, in 32-bit code, so a free lock costs no host
+  call. Standing still in `sp_a1_intro3` the thread gave 174 to 180 frames a
+  second, against 133 to 142 without it (before the lock).
 - A worker thread's screen calls go to the main thread. If the main thread waits
   for an NSLock that worker holds, neither can go on, so it runs those calls
   while it waits. Other kinds of lock still block it.
@@ -452,6 +472,9 @@ must return the version the caller was built for, because Valve reordered some i
   020 with slots read from the game's library. Other interfaces older than mac32's tables
   use the start of the next newer one, since they only gained methods.
 
+`ISteamRemoteStorage` 012 is 016 without the three asynchronous methods that come
+third to fifth there. With the table of 016 a game can write saves and not list them.
+
 **Server browser.** Steam gets host stand-ins for the game's response objects.
 `gameserveritem_t` is converted (`m_steamID` at 364 on i386, 368 on x86_64).
 
@@ -466,8 +489,8 @@ The README lists what runs. Here is what is particular to each.
   Steamworks SDK 1.55 or so. Its Chromium library is skipped:
   [#14](https://github.com/Shagulka/mac32/issues/14).
 - **Portal, Half-Life 2** (Nov 25 2024): SDK 1.65 and the font patch above.
-- **Half-Life, Counter-Strike 1.6**: one folder, SDL 2 with ARC and blocks. They
-  need no game patch.
+- **Half-Life, Counter-Strike 1.6**: one folder, SDL 2 with ARC and blocks. Their
+  patches are in the README.
 - **Counter-Strike: Source** (last Mac build) has no `hl2_osx`; Half-Life 2's works,
   since it loads `bin/launcher.dylib` from the current folder, and `MAC32_EXE_AS`
   tells the game its own folder. The launcher makes a window only with `-vulkan`,
@@ -481,7 +504,9 @@ The README lists what runs. Here is what is particular to each.
   mode doubles the volume of MP2 sound on the way in, and it writes MP2 at half
   volume. That is the program's choice.
 - **VLC 1.1.12**: [#8](https://github.com/Shagulka/mac32/issues/8).
-- **Celestia 1.6.1**: [#7](https://github.com/Shagulka/mac32/issues/7).
+- **Celestia 1.6.1**: runs. AppKit took the program's own path, an argument of
+  mac32, for a document and asked Celestia to open it; that was the error of
+  [#7](https://github.com/Shagulka/mac32/issues/7). mac32 now hides its own arguments.
 - **Firefox 3.6.28**: [#9](https://github.com/Shagulka/mac32/issues/9).
 - **Transmission 1.93** has a 64-bit slice, so it does not need mac32.
 
@@ -492,13 +517,13 @@ does, and the program carries on:
 
 - Chromium (`cef_initialize` and others): reports that it did not start. mac32's
   entry wins over the game's own export ("!name").
-- curl: [#15](https://github.com/Shagulka/mac32/issues/15)
+- curl: options that take a pointer to anything but a known string, and `curl_multi`:
+  [#15](https://github.com/Shagulka/mac32/issues/15)
 - Game controllers and force feedback: none
   ([#11](https://github.com/Shagulka/mac32/issues/11))
 - Sound input, `AudioUnitRender`
-- Signals: accepted, never delivered
-  ([#13](https://github.com/Shagulka/mac32/issues/13))
-- Carbon event and window calls: "no events", since Cocoa drives them
+- Handlers for crashes (`SIGSEGV`, `SIGBUS`, `SIGILL`, `SIGFPE`, `SIGTRAP`): kept, not
+  called, since mac32 writes its crash report
 - QuickTime other than MIDI, without Apple's QuickTime 7: image codecs (ScummVM),
   the Tune Toolbox and Note Allocator (SDL_mixer), recording and GWorlds (Valve's `video_quicktime.dylib`)
 - `KeyTranslate`: 0
@@ -522,6 +547,8 @@ does, and the program carries on:
   +rcon_password ...` and send `map` over RCON. `wait` on the command line does not
   advance. `+volume 0` loses to the saved setting, so mute over RCON as well.
   Loading a map can delete the `.HL1` to `.HL3` files in the save folder.
+- Portal opens its command port in single player only after `net_start` in
+  `autoexec.cfg`. `+maxplayers 2` opens it too, but asks for a Steam game server.
 - Some screenshot tools capture windows that are not on screen, so a picture
   does not prove that a window shows. Ask the window server for its on-screen
   list.

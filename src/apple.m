@@ -10,6 +10,8 @@
 #import <CFNetwork/CFNetwork.h>
 #import <SystemConfiguration/SystemConfiguration.h>
 #include "thunks.h"
+#include <pthread.h>
+
 #include "metal_present.h"
 
 static int w_CGLFlushDrawable(CGLContextObj c) { return m32_metal_present_cgl(c); }
@@ -26,6 +28,34 @@ static int w_Gestalt(uint32_t sel, int32_t *resp)
 	if (resp) *resp = v;
 	return e;
 }
+// Date conversions: LongDateTime is a 64-bit count of seconds since 1904,
+// two stack slots when passed by value.
+static void t_UCConvertCFAbsoluteTimeToLongDateTime(uint32_t *args, struct hres *r)
+{
+	double t;
+	memcpy(&t, args, 8);
+	LongDateTime out = 0;
+	OSStatus rc = UCConvertCFAbsoluteTimeToLongDateTime(t, &out);
+	if (!rc && A(2)) memcpy(G2H(A(2)), &out, 8);
+	RET(rc);
+}
+static void t_UCConvertLongDateTimeToCFAbsoluteTime(uint32_t *args, struct hres *r)
+{
+	LongDateTime in;
+	memcpy(&in, args, 8);
+	CFAbsoluteTime out = 0;
+	OSStatus rc = UCConvertLongDateTimeToCFAbsoluteTime(in, &out);
+	if (!rc && A(2)) memcpy(G2H(A(2)), &out, 8);
+	RET(rc);
+}
+static void t_UCConvertSecondsToCFAbsoluteTime(uint32_t *args, struct hres *r)
+{
+	CFAbsoluteTime out = 0;
+	OSStatus rc = UCConvertSecondsToCFAbsoluteTime(A(0), &out);
+	if (!rc && A(1)) memcpy(G2H(A(1)), &out, 8);
+	RET(rc);
+}
+static CFStringRef w_CSCopyUserName(int short_name) { return CSCopyUserName(short_name != 0); }
 // The launcher brings itself forward with the old Carbon call, which modern
 // macOS ignores; ask AppKit as well.
 static int w_SetFrontProcess(const ProcessSerialNumber *p)
@@ -84,10 +114,12 @@ static uint32_t w_GetCurrentEventButtonState(void)
 	return state;
 }
 static int g_mouse_associated = 1;
-static int w_CGAssociateMouseAndMouseCursorPosition(int connected)
+static int w_CGAssociateMouseAndMouseCursorPosition(int associated)
 {
-	g_mouse_associated = (connected != 0);
-	return CGAssociateMouseAndMouseCursorPosition(connected != 0);
+	extern void mac32_cursor_mouse_associated(int);
+	g_mouse_associated = (associated != 0);
+	mac32_cursor_mouse_associated(associated);
+	return CGAssociateMouseAndMouseCursorPosition(associated);
 }
 static int w_CGWarpMouseCursorPosition(float x, float y)
 {
@@ -148,6 +180,64 @@ static void t_CFUserNotificationDisplayAlert(uint32_t *args, struct hres *r)
 	fprintf(stderr, "[mac32] alert: %s\n  %s\n", h.UTF8String ?: "", m.UTF8String ?: "");
 	if (A(11)) *(uint32_t *)G2H(A(11)) = kCFUserNotificationDefaultResponse;
 	RET(0);
+}
+
+// Display reconfiguration callbacks: the program's function is called from
+// the host's. (From the DiRT 3 launcher by PipeKnight.)
+struct display_callback {
+	g32 function, context;
+	struct display_callback *next;
+};
+static pthread_mutex_t display_callbacks_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct display_callback *display_callbacks;
+
+static void display_changed(CGDirectDisplayID display, CGDisplayChangeSummaryFlags flags, void *context)
+{
+	const struct display_callback *callback = context;
+	gcall(callback->function, 3, display, flags, callback->context);
+}
+
+static CGError w_CGDisplayRegisterReconfigurationCallback(g32 function, g32 context)
+{
+	if (!function) return kCGErrorIllegalArgument;
+	pthread_mutex_lock(&display_callbacks_lock);
+	for (struct display_callback *it = display_callbacks; it; it = it->next) {
+		if (it->function == function && it->context == context) {
+			pthread_mutex_unlock(&display_callbacks_lock);
+			return kCGErrorSuccess;
+		}
+	}
+	struct display_callback *callback = malloc(sizeof *callback);
+	if (!callback) {
+		pthread_mutex_unlock(&display_callbacks_lock);
+		return kCGErrorFailure;
+	}
+	*callback = (struct display_callback){ function, context, display_callbacks };
+	CGError status = CGDisplayRegisterReconfigurationCallback(display_changed, callback);
+	if (!status) display_callbacks = callback;
+	else free(callback);
+	pthread_mutex_unlock(&display_callbacks_lock);
+	return status;
+}
+
+static CGError w_CGDisplayRemoveReconfigurationCallback(g32 function, g32 context)
+{
+	pthread_mutex_lock(&display_callbacks_lock);
+	struct display_callback **slot = &display_callbacks;
+	for (; *slot; slot = &(*slot)->next) {
+		struct display_callback *callback = *slot;
+		if (callback->function == function && callback->context == context) {
+			CGError status = CGDisplayRemoveReconfigurationCallback(display_changed, callback);
+			if (!status) {
+				*slot = callback->next;
+				free(callback);
+			}
+			pthread_mutex_unlock(&display_callbacks_lock);
+			return status;
+		}
+	}
+	pthread_mutex_unlock(&display_callbacks_lock);
+	return kCGErrorIllegalArgument;
 }
 
 // CGL: object out-parameters become handles
@@ -239,17 +329,19 @@ static void init_zero(g32 a) { *(uint32_t *)G2H(a) = 0; }
 // ---- more CoreFoundation ----------------------------------------------------------
 // The guest passes &kCFTypeDictionaryKeyCallBacks etc.: our guest copies of
 // those data symbols stand for the host's structs.
-static g32 g_dkey, g_dval, g_arr, g_cskey;
+static g32 g_dkey, g_dval, g_arr, g_cskey, g_set;
 static void init_cskey(g32 a) { g_cskey = a; }
 static void init_dkey(g32 a) { g_dkey = a; }
 static void init_dval(g32 a) { g_dval = a; }
 static void init_arr(g32 a) { g_arr = a; }
+static void init_set(g32 a) { g_set = a; }
 static const void *cb_dict(g32 g)
 {
 	if (!g) return NULL;
 	if (g == g_dkey) return &kCFTypeDictionaryKeyCallBacks;
 	if (g == g_dval) return &kCFTypeDictionaryValueCallBacks;
 	if (g == g_arr) return &kCFTypeArrayCallBacks;
+	if (g == g_set) return &kCFTypeSetCallBacks;
 	if (g == g_cskey) return &kCFCopyStringDictionaryKeyCallBacks;
 	die("CF collection with custom callbacks (%#x) is not supported", g);
 }
@@ -260,6 +352,10 @@ static void init_null(g32 a) { *(uint32_t *)G2H(a) = hobj_wrap((void *)kCFNull);
 static void t_CFDictionaryCreateMutable(uint32_t *args, struct hres *r)
 {
 	RET(hobj_wrap(CFDictionaryCreateMutable(NULL, (int32_t)A(1), cb_dict(A(2)), cb_dict(A(3)))));
+}
+static void t_CFSetCreateMutable(uint32_t *args, struct hres *r)
+{
+	RET(hobj_wrap(CFSetCreateMutable(NULL, (int32_t)A(1), cb_dict(A(2)))));
 }
 static void t_CFArrayCreateMutable(uint32_t *args, struct hres *r)
 {
@@ -316,6 +412,144 @@ static void t_CFStringFind(uint32_t *args, struct hres *r)
 	CFRange rg = CFStringFind(hobj_unwrap(A(0)), hobj_unwrap(A(1)), A(2));
 	r->rax = (uint32_t)rg.location | (uint64_t)(uint32_t)rg.length << 32;
 }
+// ---- CFDictionary and CFSet: contents to the program ------------------------------
+// (CFDictionaryGetKeysAndValues and CFDictionaryApplyFunction from the DiRT 3
+// launcher by PipeKnight.)
+struct dict_outputs { g32 *keys, *values; };
+static void write_dict_entry(const void *key, const void *value, void *opaque)
+{
+	struct dict_outputs *outputs = opaque;
+	if (outputs->keys) *outputs->keys++ = hobj_wrap((void *)key);
+	if (outputs->values) *outputs->values++ = hobj_wrap((void *)value);
+}
+static void t_CFDictionaryGetKeysAndValues(uint32_t *args, struct hres *r)
+{
+	(void)r;
+	struct dict_outputs outputs = { A(1) ? G2H(A(1)) : NULL, A(2) ? G2H(A(2)) : NULL };
+	CFDictionaryApplyFunction(hobj_unwrap(A(0)), write_dict_entry, &outputs);
+}
+
+struct applier { g32 function, context; };
+static void call_dict_applier(const void *key, const void *value, void *opaque)
+{
+	const struct applier *applier = opaque;
+	gcall(applier->function, 3, hobj_wrap((void *)key), hobj_wrap((void *)value), applier->context);
+}
+static void t_CFDictionaryApplyFunction(uint32_t *args, struct hres *r)
+{
+	(void)r;
+	struct applier applier = { A(1), A(2) };
+	CFDictionaryApplyFunction(hobj_unwrap(A(0)), call_dict_applier, &applier);
+}
+static void call_set_applier(const void *value, void *opaque)
+{
+	const struct applier *applier = opaque;
+	gcall(applier->function, 2, hobj_wrap((void *)value), applier->context);
+}
+static void t_CFSetApplyFunction(uint32_t *args, struct hres *r)
+{
+	(void)r;
+	struct applier applier = { A(1), A(2) };
+	CFSetApplyFunction(hobj_unwrap(A(0)), call_set_applier, &applier);
+}
+
+// ---- CFTree and CFXML ------------------------------------------------------
+// (From the DiRT 3 launcher by PipeKnight.)
+struct tree_applier { g32 function, context; };
+static void call_cf_tree_applier(const void *child, void *opaque)
+{
+	const struct tree_applier *applier = opaque;
+	gcall(applier->function, 2, hobj_wrap((void *)child), applier->context);
+}
+static void t_CFTreeApplyFunctionToChildren(uint32_t *args, struct hres *r)
+{
+	(void)r;
+	struct tree_applier applier = { A(1), A(2) };
+	CFTreeApplyFunctionToChildren(hobj_unwrap(A(0)), call_cf_tree_applier, &applier);
+}
+
+// A node's info is a small struct of object references that the program reads
+// directly: it gets a copy in its own memory, with 4-byte handles, that
+// lives as long as the node's own info does.
+struct xml_element32 { g32 attributes, order; uint8_t empty, padding[3]; };
+
+static void t_CFXMLNodeGetInfoPtr(uint32_t *args, struct hres *r)
+{
+	CFXMLNodeRef node = hobj_unwrap(A(0));
+	const void *info = CFXMLNodeGetInfoPtr(node);
+	g32 result = 0;
+	if (info) switch (CFXMLNodeGetTypeCode(node)) {
+	case kCFXMLNodeTypeElement: {
+		const CFXMLElementInfo *host = info;
+		g32 attributes = hobj_wrap((void *)host->attributes);
+		result = hobj_wrap_block((void *)info, sizeof(struct xml_element32), attributes);
+		*(struct xml_element32 *)G2H(result) = (struct xml_element32){
+			attributes, hobj_wrap((void *)host->attributeOrder), host->isEmpty, {0}
+		};
+		break;
+	}
+	case kCFXMLNodeTypeDocument: {
+		const CFXMLDocumentInfo *host = info;
+		result = hobj_wrap_block((void *)info, sizeof(struct xml_element32), hobj_wrap((void *)host->sourceURL));
+		((uint32_t *)G2H(result))[1] = host->encoding;
+		break;
+	}
+	case kCFXMLNodeTypeProcessingInstruction: {
+		const CFXMLProcessingInstructionInfo *host = info;
+		result = hobj_wrap_block((void *)info, sizeof(struct xml_element32), hobj_wrap((void *)host->dataString));
+		break;
+	}
+	default:
+		break;
+	}
+	RET(result);
+}
+
+static void t_CFXMLNodeCreate(uint32_t *args, struct hres *r)
+{
+	// allocator, type, dataString, *info, version
+	const uint32_t *guest = A(3) ? G2H(A(3)) : NULL;
+	CFXMLElementInfo element;
+	CFXMLDocumentInfo document;
+	CFXMLProcessingInstructionInfo instruction;
+	const void *info = NULL;
+	if (guest) switch (A(1)) {
+	case kCFXMLNodeTypeElement: {
+		const struct xml_element32 *fields = (const void *)guest;
+		element = (CFXMLElementInfo){ hobj_unwrap(fields->attributes), hobj_unwrap(fields->order), fields->empty, {0} };
+		info = &element;
+		break;
+	}
+	case kCFXMLNodeTypeDocument:
+		document = (CFXMLDocumentInfo){ hobj_unwrap(guest[0]), guest[1] };
+		info = &document;
+		break;
+	case kCFXMLNodeTypeProcessingInstruction:
+		instruction = (CFXMLProcessingInstructionInfo){ hobj_unwrap(guest[0]) };
+		info = &instruction;
+		break;
+	default:
+		RET(0);
+		return;
+	}
+	RET(hobj_wrap((void *)CFXMLNodeCreate(hobj_unwrap(A(0)), A(1),
+		hobj_unwrap(A(2)), info, (int32_t)A(4))));
+}
+
+// the found range goes out through a pointer to two 4-byte words
+// (from the DiRT 3 launcher by PipeKnight)
+static void t_CFStringFindWithOptions(uint32_t *args, struct hres *r)
+{
+	CFRange result;
+	Boolean found = CFStringFindWithOptions(hobj_unwrap(A(0)), hobj_unwrap(A(1)),
+		CFRangeMake((int32_t)A(2), (int32_t)A(3)), A(4), &result);
+	if (found && A(5)) {
+		int32_t *out = G2H(A(5));
+		out[0] = (int32_t)result.location;
+		out[1] = (int32_t)result.length;
+	}
+	RET(found);
+}
 static void t_CFStringGetBytes(uint32_t *args, struct hres *r)
 {
 	// str, CFRange (2 words), enc, lossByte, isExternal, buf, maxLen, *usedLen
@@ -360,6 +594,25 @@ static void t_CFUUIDGetConstantUUIDWithBytes(uint32_t *args, struct hres *r)
 	uint8_t *b = (uint8_t *)&args[1];
 	RET(hobj_wrap((void *)CFUUIDGetConstantUUIDWithBytes(NULL, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
 							       b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15])));
+}
+// CFGregorianDate: 16 bytes with the same layout on both sides; returned
+// through the hidden pointer (popped by the callee), passed in 4 stack slots.
+_Static_assert(sizeof(CFGregorianDate) == 16, "CFGregorianDate is 16 bytes");
+static void t_CFAbsoluteTimeGetGregorianDate(uint32_t *args, struct hres *r)
+{
+	double t;
+	memcpy(&t, args + 1, 8);
+	CFGregorianDate d = CFAbsoluteTimeGetGregorianDate(t, A(3) ? hobj_unwrap(A(3)) : NULL);
+	memcpy(G2H(A(0)), &d, sizeof d);
+	r->rax = A(0);
+	r->flags |= F_POP4;
+}
+static void t_CFGregorianDateGetAbsoluteTime(uint32_t *args, struct hres *r)
+{
+	CFGregorianDate d;
+	memcpy(&d, args, sizeof d);
+	r->st0 = CFGregorianDateGetAbsoluteTime(d, A(4) ? hobj_unwrap(A(4)) : NULL);
+	r->flags |= F_ST0;
 }
 static void t_CFUUIDGetUUIDBytes(uint32_t *args, struct hres *r)
 {
@@ -446,7 +699,9 @@ static struct hfn apple[] = {
 	R("_CFUserNotificationDisplayAlert", t_CFUserNotificationDisplayAlert),
 	D("_kCFAllocatorDefault", 4, init_zero),
 	D("_kCFTypeDictionaryKeyCallBacks", 32, init_dkey), D("_kCFTypeDictionaryValueCallBacks", 32, init_dval),
-	D("_kCFTypeArrayCallBacks", 32, init_arr), D("_kCFCopyStringDictionaryKeyCallBacks", 32, init_cskey),
+	D("_kCFTypeArrayCallBacks", 32, init_arr), D("_kCFTypeSetCallBacks", 32, init_set),
+	R("_CFSetCreateMutable", t_CFSetCreateMutable),
+	G("_CFSetAddValue", CFSetAddValue, "v:oo"), G("_CFSetContainsValue", CFSetContainsValue, "b:oo"), D("_kCFCopyStringDictionaryKeyCallBacks", 32, init_cskey),
 	D("_kCFBooleanTrue", 4, init_true), D("_kCFBooleanFalse", 4, init_false), D("_kCFNull", 4, init_null),
 	R("_CFDictionaryCreateMutable", t_CFDictionaryCreateMutable), R("_CFArrayCreateMutable", t_CFArrayCreateMutable),
 	R("_CFArrayCreate", t_CFArrayCreate), R("_CFDictionaryCreate", t_CFDictionaryCreate),
@@ -461,6 +716,12 @@ static struct hfn apple[] = {
 	G("_CFCharacterSetIsCharacterMember", w_CFCharacterSetIsCharacterMember, "i:ou"),
 	G("_CFCharacterSetIsLongCharacterMember", w_CFCharacterSetIsLongCharacterMember, "i:ou"),
 	G("_CFDataCreate", w_CFDataCreate, "o:opi"),
+	R("_CFTreeApplyFunctionToChildren", t_CFTreeApplyFunctionToChildren),
+	R("_CFDictionaryGetKeysAndValues", t_CFDictionaryGetKeysAndValues),
+	R("_CFDictionaryApplyFunction", t_CFDictionaryApplyFunction), R("_CFSetApplyFunction", t_CFSetApplyFunction),
+	G("_CFDictionaryGetCountOfKey", CFDictionaryGetCountOfKey, "i:oo"),
+	R("_CFXMLNodeGetInfoPtr", t_CFXMLNodeGetInfoPtr), R("_CFXMLNodeCreate", t_CFXMLNodeCreate),
+	R("_CFStringFindWithOptions", t_CFStringFindWithOptions),
 	R("_CFStringFind", t_CFStringFind), R("_CFStringGetBytes", t_CFStringGetBytes),
 	G("_CFStringCreateWithBytes", w_CFStringCreateWithBytes, "o:opiuu"),
 	G("_CFStringCreateWithCharacters", w_CFStringCreateWithCharacters, "o:opi"),
@@ -538,6 +799,8 @@ static struct hfn apple[] = {
 	G("_CGDisplayIsActive", w_CGDisplayIsActive, "i:u"),
 	G("_CGDisplayPixelsHigh", w_CGDisplayPixelsHigh, "u:u"),
 	G("_CGDisplayPixelsWide", w_CGDisplayPixelsWide, "u:u"),
+	G("_CGDisplayRegisterReconfigurationCallback", w_CGDisplayRegisterReconfigurationCallback, "i:uu"),
+	G("_CGDisplayRemoveReconfigurationCallback", w_CGDisplayRemoveReconfigurationCallback, "i:uu"),
 	G("_CGMainDisplayID", CGMainDisplayID, "u:"),
 	G("_CGDisplayIOServicePort", CGDisplayIOServicePort, "u:u"),
 	G("_CGSetDisplayTransferByTable", CGSetDisplayTransferByTable, "i:uuppp"),
@@ -552,8 +815,16 @@ static struct hfn apple[] = {
 	G("_IORegistryEntryCreateCFProperty", IORegistryEntryCreateCFProperty, "o:uoou"),
 	G("_IORegistryEntrySearchCFProperty", IORegistryEntrySearchCFProperty, "o:upoou"),
 	G("_IORegistryEntryGetParentEntry", IORegistryEntryGetParentEntry, "i:upp"),
+	G("_IORegistryEntryGetName", IORegistryEntryGetName, "i:up"), G("_IORegistryEntryFromPath", IORegistryEntryFromPath, "u:up"),
+	G("_IORegistryEntryCreateIterator", IORegistryEntryCreateIterator, "i:upup"), G("_IOObjectConformsTo", IOObjectConformsTo, "i:up"),
+	G("_IOServiceGetMatchingService", IOServiceGetMatchingService, "u:uo"), G("_IOServiceNameMatching", IOServiceNameMatching, "o:p"),
+	G("_IOBSDNameMatching", IOBSDNameMatching, "o:uup"),
 	// Carbon
-	G("_Gestalt", w_Gestalt, "i:up"),
+	G("_Gestalt", w_Gestalt, "i:up"), G("_CSCopyUserName", w_CSCopyUserName, "o:i"),
+	R("_UCConvertCFAbsoluteTimeToLongDateTime", t_UCConvertCFAbsoluteTimeToLongDateTime),
+	R("_UCConvertLongDateTimeToCFAbsoluteTime", t_UCConvertLongDateTimeToCFAbsoluteTime),
+	R("_UCConvertSecondsToCFAbsoluteTime", t_UCConvertSecondsToCFAbsoluteTime),
+	R("_CFAbsoluteTimeGetGregorianDate", t_CFAbsoluteTimeGetGregorianDate), R("_CFGregorianDateGetAbsoluteTime", t_CFGregorianDateGetAbsoluteTime),
 	G("_GetCurrentEventButtonState", w_GetCurrentEventButtonState, "u:"),
 	G("_GetCurrentKeyModifiers", GetCurrentKeyModifiers, "u:"),
 	G("_SetFrontProcess", w_SetFrontProcess, "i:p"),
@@ -577,6 +848,8 @@ static struct hfn apple[] = {
 	G("_CGLDescribeRenderer", CGLDescribeRenderer, "i:oiup"),
 	G("_CGLErrorString", CGLErrorString, "S:i"),
 	G("_CGLFlushDrawable", w_CGLFlushDrawable, "i:o"),
+	G("_CGLClearDrawable", CGLClearDrawable, "i:o"),
+	G("_CGLGetShareGroup", CGLGetShareGroup, "o:o"),
 	G("_CGLLockContext", CGLLockContext, "i:o"),
 	G("_CGLUnlockContext", CGLUnlockContext, "i:o"),
 };

@@ -188,6 +188,13 @@ static void t_AudioHardwareGetProperty(uint32_t *args, struct hres *r)
 	if (!f) f = sym("AudioHardwareGetProperty");
 	RET(f ? f(A(0), G2H(A(1)), G2H(A(2))) : kAudioHardwareUnspecifiedError);
 }
+static void t_AudioHardwareGetPropertyInfo(uint32_t *args, struct hres *r)
+{
+	// propID, *size, *writable
+	static OSStatus (*f)(UInt32, UInt32 *, Boolean *);
+	if (!f) f = sym("AudioHardwareGetPropertyInfo");
+	RET(f ? f(A(0), A(1) ? G2H(A(1)) : NULL, A(2) ? G2H(A(2)) : NULL) : kAudioHardwareUnspecifiedError);
+}
 static void t_AudioDeviceGetProperty(uint32_t *args, struct hres *r)
 {
 	// device, channel, isInput, propID, *size, data
@@ -544,6 +551,131 @@ static void t_MusicTrackGetProperty(uint32_t *args, struct hres *r)
 }
 #pragma clang diagnostic pop
 
+// ---- AudioFile with the program's callbacks, and ExtAudioFile on top ------------
+// The host calls trampolines that call the guest functions. The host's read
+// buffer is not guest memory, so the guest reads into a guest block that is
+// then copied. The 64-bit position goes as two words; GetSize returns edx:eax.
+struct gafile { g32 user, read, write, get_size, set_size, scratch; uint32_t cap; };
+static g32 af_scratch(struct gafile *f, uint32_t n)
+{
+	if (n > f->cap) {
+		if (f->scratch) gfree(f->scratch);
+		f->cap = n < 65536 ? 65536 : n;
+		f->scratch = gmalloc(f->cap);
+	}
+	return f->scratch;
+}
+static OSStatus af_read(void *ud, SInt64 pos, UInt32 n, void *buf, UInt32 *actual)
+{
+	struct gafile *f = ud;
+	g32 b = af_scratch(f, n + 4), cnt = b + n;
+	*(uint32_t *)G2H(cnt) = 0;
+	OSStatus s = (OSStatus)gcall(f->read, 6, f->user, (uint32_t)pos, (uint32_t)((uint64_t)pos >> 32), n, b, cnt);
+	uint32_t got = *(uint32_t *)G2H(cnt);
+	if (got > n) got = n;
+	memcpy(buf, G2H(b), got);
+	*actual = got;
+	return s;
+}
+static OSStatus af_write(void *ud, SInt64 pos, UInt32 n, const void *buf, UInt32 *actual)
+{
+	struct gafile *f = ud;
+	g32 b = af_scratch(f, n + 4), cnt = b + n;
+	memcpy(G2H(b), buf, n);
+	*(uint32_t *)G2H(cnt) = 0;
+	OSStatus s = (OSStatus)gcall(f->write, 6, f->user, (uint32_t)pos, (uint32_t)((uint64_t)pos >> 32), n, b, cnt);
+	*actual = *(uint32_t *)G2H(cnt);
+	return s;
+}
+static SInt64 af_get_size(void *ud) { struct gafile *f = ud; return (SInt64)gcall(f->get_size, 1, f->user); }
+static OSStatus af_set_size(void *ud, SInt64 n)
+{
+	struct gafile *f = ud;
+	return (OSStatus)gcall(f->set_size, 3, f->user, (uint32_t)n, (uint32_t)((uint64_t)n >> 32));
+}
+#define AF_MAX 128
+static struct { AudioFileID id; struct gafile *f; } afiles[AF_MAX];
+static pthread_mutex_t af_lock = PTHREAD_MUTEX_INITIALIZER;
+// AudioFileOpenWithCallbacks(user, read, write, getSize, setSize, typeHint, *outFile)
+static void t_AudioFileOpenWithCallbacks(uint32_t *args, struct hres *r)
+{
+	struct gafile *f = calloc(1, sizeof *f);
+	*f = (struct gafile){ A(0), A(1), A(2), A(3), A(4), 0, 0 };
+	AudioFileID id = NULL;
+	OSStatus s = AudioFileOpenWithCallbacks(f, af_read, A(2) ? af_write : NULL, af_get_size,
+						A(4) ? af_set_size : NULL, A(5), &id);
+	if (s) { free(f); RET(s); return; }
+	pthread_mutex_lock(&af_lock);
+	for (int i = 0; i < AF_MAX; i++) if (!afiles[i].id) { afiles[i].id = id; afiles[i].f = f; break; }
+	pthread_mutex_unlock(&af_lock);
+	*(g32 *)G2H(A(6)) = hobj_wrap(id);
+	RET(0);
+}
+static void t_AudioFileClose(uint32_t *args, struct hres *r)
+{
+	AudioFileID id = hobj_unwrap(A(0));
+	OSStatus s = AudioFileClose(id);
+	pthread_mutex_lock(&af_lock);
+	for (int i = 0; i < AF_MAX; i++)
+		if (afiles[i].id == id) {
+			if (afiles[i].f->scratch) gfree(afiles[i].f->scratch);
+			free(afiles[i].f);
+			afiles[i].id = NULL;
+		}
+	pthread_mutex_unlock(&af_lock);
+	RET(s);
+}
+static void t_ExtAudioFileWrapAudioFileID(uint32_t *args, struct hres *r)
+{
+	ExtAudioFileRef x = NULL;
+	OSStatus s = ExtAudioFileWrapAudioFileID(hobj_unwrap(A(0)), A(1) & 0xff, &x);
+	*(g32 *)G2H(A(2)) = s ? 0 : hobj_wrap(x);
+	RET(s);
+}
+static OSStatus w_ExtAudioFileDispose(ExtAudioFileRef x) { return ExtAudioFileDispose(x); }
+static OSStatus w_ExtAudioFileSetProperty(ExtAudioFileRef x, uint32_t id, uint32_t n, const void *d)
+{
+	return ExtAudioFileSetProperty(x, id, n, d);
+}
+// ExtAudioFileGetProperty(ref, id, *ioSize, *out): the AudioFile and the
+// converter are objects (4 bytes in the guest); the rest have one layout
+static void t_ExtAudioFileGetProperty(uint32_t *args, struct hres *r)
+{
+	ExtAudioFileRef x = hobj_unwrap(A(0));
+	uint32_t id = A(1), *size = G2H(A(2));
+	if (id == kExtAudioFileProperty_AudioFile || id == kExtAudioFileProperty_AudioConverter) {
+		void *obj = NULL;
+		UInt32 n = sizeof obj;
+		OSStatus s = ExtAudioFileGetProperty(x, id, &n, &obj);
+		if (!s) { *(g32 *)G2H(A(3)) = obj ? hobj_wrap(obj) : 0; *size = 4; }
+		RET(s);
+		return;
+	}
+	UInt32 n = *size;
+	OSStatus s = ExtAudioFileGetProperty(x, id, &n, G2H(A(3)));
+	*size = n;
+	RET(s);
+}
+// ExtAudioFileRead(ref, *ioFrames, *bufferList): the i386 AudioBufferList is
+// {u32 count; {u32 channels; u32 bytes; ptr data} x count}
+static void t_ExtAudioFileRead(uint32_t *args, struct hres *r)
+{
+	uint32_t *g = G2H(A(2)), n = g[0];
+	if (n > 64) { RET(kAudio_ParamError); return; }
+	AudioBufferList *h = calloc(1, offsetof(AudioBufferList, mBuffers) + n * sizeof(AudioBuffer) + sizeof(AudioBuffer));
+	h->mNumberBuffers = n;
+	for (uint32_t i = 0; i < n; i++) {
+		h->mBuffers[i].mNumberChannels = g[1 + 3 * i];
+		h->mBuffers[i].mDataByteSize = g[2 + 3 * i];
+		h->mBuffers[i].mData = g[3 + 3 * i] ? G2H(g[3 + 3 * i]) : NULL;
+	}
+	OSStatus s = ExtAudioFileRead(hobj_unwrap(A(0)), G2H(A(1)), h);
+	for (uint32_t i = 0; i < n; i++) g[2 + 3 * i] = h->mBuffers[i].mDataByteSize;
+	free(h);
+	RET(s);
+}
+static int w_AudioQueueGetPropertySize(AudioQueueRef q, uint32_t id, UInt32 *n) { return AudioQueueGetPropertySize(q, id, n); }
+
 static struct hfn au[] = {
 	R("_AudioQueueNewOutput", t_AudioQueueNewOutput),
 	R("_AudioConverterNew", t_AudioConverterNew), G("_AudioConverterDispose", w_AudioConverterDispose, "i:o"),
@@ -587,8 +719,15 @@ static struct hfn au[] = {
 	G("_AudioQueueSetParameter", w_AudioQueueSetParameter, "i:ouf"),
 	G("_AudioQueueGetParameter", w_AudioQueueGetParameter, "i:oup"),
 	G("_AudioQueueGetProperty", w_AudioQueueGetProperty, "i:oupp"),
+	G("_AudioQueueGetPropertySize", w_AudioQueueGetPropertySize, "i:oup"),
+	R("_AudioFileOpenWithCallbacks", t_AudioFileOpenWithCallbacks), R("_AudioFileClose", t_AudioFileClose),
+	R("_ExtAudioFileWrapAudioFileID", t_ExtAudioFileWrapAudioFileID), G("_ExtAudioFileDispose", w_ExtAudioFileDispose, "i:o"),
+	R("_ExtAudioFileGetProperty", t_ExtAudioFileGetProperty), G("_ExtAudioFileSetProperty", w_ExtAudioFileSetProperty, "i:oupp"),
+	R("_ExtAudioFileRead", t_ExtAudioFileRead),
 	G("_AudioQueueSetProperty", w_AudioQueueSetProperty, "i:oupu"),
 	R("_AudioHardwareGetProperty", t_AudioHardwareGetProperty),
+	R("_AudioHardwareGetPropertyInfo", t_AudioHardwareGetPropertyInfo),
+	R("_AudioHardwareAddPropertyListener", t_ok),	// device changes: see t_ok
 	R("_AudioDeviceGetProperty", t_AudioDeviceGetProperty),
 	R("_AudioDeviceGetPropertyInfo", t_AudioDeviceGetPropertyInfo),
 	R("_AudioDeviceSetProperty", t_AudioDeviceSetProperty),

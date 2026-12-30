@@ -10,6 +10,7 @@
 #include <zlib.h>
 #include <pthread.h>
 #include <limits.h>
+#include <ffi/ffi.h>
 #include <langinfo.h>
 #include <mach-o/arch.h>
 #include <xlocale.h>
@@ -312,10 +313,6 @@ static int w_FSpMakeFSRef(const void *spec, FSRef *ref)
 // recognise them later. mac32 does not change the user's files, and it finds
 // MIDI by content, so a request for the Finder info alone does nothing and
 // succeeds. Any other field is not bridged: paramErr, so no caller thinks it was set.
-static int w_FSSetCatalogInfo(const FSRef *ref, uint32_t which, const void *info)
-{
-	return which & ~(uint32_t)kFSCatInfoFinderInfo ? paramErr : noErr;
-}
 
 // FSCatalogInfo, pack 2 on both. Offsets 0-55 match; the permissions field is
 // UInt32[4] (16 bytes) on i386 but FSPermissionInfo (20 bytes, fileSec is 8
@@ -516,6 +513,64 @@ static void t_CGContextDrawImage(uint32_t *args, struct hres *r)
 	CGImageRetain(img);
 	dispatch_async(dispatch_get_main_queue(), ^{ show_frame(w, img); CGImageRelease(img); });
 }
+// CGFloat arrays and transforms are floats in the guest
+static CGAffineTransform guest_transform(g32 g)
+{
+	const float *m = G2H(g);
+	return CGAffineTransformMake(m[0], m[1], m[2], m[3], m[4], m[5]);
+}
+static void t_CGImageCreate(uint32_t *args, struct hres *r)
+{
+	// width, height, bitsPerComponent, bitsPerPixel, bytesPerRow, space, bitmapInfo,
+	// provider, const CGFloat *decode, bool shouldInterpolate, intent
+	CGColorSpaceRef space = hobj_unwrap(A(5));
+	CGFloat decode[2 * 8];
+	const CGFloat *d = NULL;
+	if (A(8)) {
+		size_t n = 2 * (space ? CGColorSpaceGetNumberOfComponents(space) : 1);
+		if (n > sizeof decode / sizeof *decode) n = sizeof decode / sizeof *decode;
+		for (size_t i = 0; i < n; i++) decode[i] = ((const float *)G2H(A(8)))[i];
+		d = decode;
+	}
+	RET(hobj_wrap(CGImageCreate(A(0), A(1), A(2), A(3), A(4), space, A(6), hobj_unwrap(A(7)), d,
+				    A(9) & 0xff, (CGColorRenderingIntent)A(10))));
+}
+static void t_CGPathMoveToPoint(uint32_t *args, struct hres *r)
+{
+	CGAffineTransform m;
+	if (A(1)) m = guest_transform(A(1));
+	CGPathMoveToPoint(hobj_unwrap(A(0)), A(1) ? &m : NULL, F32(A(2)), F32(A(3)));
+}
+static void t_CGPathAddLineToPoint(uint32_t *args, struct hres *r)
+{
+	CGAffineTransform m;
+	if (A(1)) m = guest_transform(A(1));
+	CGPathAddLineToPoint(hobj_unwrap(A(0)), A(1) ? &m : NULL, F32(A(2)), F32(A(3)));
+}
+static void t_CGPathAddArcToPoint(uint32_t *args, struct hres *r)
+{
+	CGAffineTransform m;
+	if (A(1)) m = guest_transform(A(1));
+	CGPathAddArcToPoint(hobj_unwrap(A(0)), A(1) ? &m : NULL, F32(A(2)), F32(A(3)), F32(A(4)), F32(A(5)), F32(A(6)));
+}
+static void t_CGContextSetLineDash(uint32_t *args, struct hres *r)
+{
+	// context, CGFloat phase, const CGFloat *lengths, size_t count
+	size_t n = A(3);
+	CGFloat *lengths = n ? calloc(n, sizeof *lengths) : NULL;
+	for (size_t i = 0; i < n; i++) lengths[i] = ((const float *)G2H(A(2)))[i];
+	CGContextSetLineDash(hobj_unwrap(A(0)), F32(A(1)), lengths, n);
+	free(lengths);
+}
+static void init_lossy(g32 a) { U32(a) = hobj_wrap((void *)kCGImageDestinationLossyCompressionQuality); }
+static void init_tiff(g32 a) { U32(a) = hobj_wrap((void *)kCGImagePropertyTIFFDictionary); }
+static void init_tiff_compression(g32 a) { U32(a) = hobj_wrap((void *)kCGImagePropertyTIFFCompression); }
+static void init_tiff_copyright(g32 a) { U32(a) = hobj_wrap((void *)kCGImagePropertyTIFFCopyright); }
+static void init_tiff_date(g32 a) { U32(a) = hobj_wrap((void *)kCGImagePropertyTIFFDateTime); }
+static void init_tiff_document(g32 a) { U32(a) = hobj_wrap((void *)kCGImagePropertyTIFFDocumentName); }
+static void init_tiff_description(g32 a) { U32(a) = hobj_wrap((void *)kCGImagePropertyTIFFImageDescription); }
+static void init_tiff_software(g32 a) { U32(a) = hobj_wrap((void *)kCGImagePropertyTIFFSoftware); }
+
 static void t_CGImageCreateWithImageInRect(uint32_t *args, struct hres *r)
 {
 	RET(hobj_wrap(CGImageCreateWithImageInRect(hobj_unwrap(A(0)), CGRectMake(F32(A(1)), F32(A(2)), F32(A(3)), F32(A(4))))));
@@ -708,29 +763,6 @@ static int w_socketpair(int d, int t, int p, int *sv) { return socketpair(d, t, 
 #include <errno.h>
 #include <semaphore.h>
 
-static void t_sem_open(uint32_t *args, struct hres *r)
-{
-    const char *name = (const char *)G2H(A(0));
-    int flags = (int)A(1);
-
-    sem_t *s = (flags & O_CREAT)
-        ? sem_open(name, flags, (mode_t)A(2), (unsigned)A(3))
-        : sem_open(name, flags);
-
-    if (s == SEM_FAILED) {
-        RET(UINT32_MAX);
-        return;
-    }
-
-    if ((uintptr_t)s >= UINT32_MAX) {
-        sem_close(s);
-        errno = EOVERFLOW;
-        RET(UINT32_MAX);
-        return;
-    }
-
-    RET((uintptr_t)s);
-}
 
 
 // mac32 AGL renderer queries v1. Guest handles are opaque, never host pointers.
@@ -888,17 +920,49 @@ static void m32_semaphore_timedwait(uint32_t *args, struct hres *r)
 }
 
 
-static void m32_audio_add_listener(uint32_t *args, struct hres *r)
-{
-    LOG("audio-listener: property=0x%08x callback=0x%08x userdata=0x%08x\n",
-        A(0), A(1), A(2));
-    RET(kAudioHardwareUnsupportedOperationError);
-}
 
 static int w_sem_init(sem_t *s, int ps, uint32_t v) { return sem_init(s, ps, v); }
-static int w_sem_wait(sem_t *s) { return sem_wait(s); }
-static int w_sem_post(sem_t *s) { return sem_post(s); }
-
+// Named semaphores live in the host: sem_open hands the guest a small guest
+// cell that stands for the host sem_t, and wait, post and close look it up
+// (other semaphores are guest memory, from sem_init)
+enum { NAMED_SEMS = 64 };
+static struct { g32 g; sem_t *h; } named_sems[NAMED_SEMS];
+static pthread_mutex_t named_sems_lock = PTHREAD_MUTEX_INITIALIZER;
+static sem_t *host_sem(g32 g)
+{
+	sem_t *h = NULL;
+	pthread_mutex_lock(&named_sems_lock);
+	for (int i = 0; i < NAMED_SEMS && !h; i++) if (named_sems[i].g == g) h = named_sems[i].h;
+	pthread_mutex_unlock(&named_sems_lock);
+	return h ? h : (sem_t *)G2H(g);
+}
+static void t_sem_open(uint32_t *args, struct hres *r)
+{
+	// name, oflag, and with O_CREAT: mode (promoted to int), value
+	sem_t *h = sem_open(G2H(A(0)), (int)A(1), (mode_t)A(2), A(3));
+	if (h == SEM_FAILED) { RET(0xffffffffu); return; }
+	g32 g = 0;
+	pthread_mutex_lock(&named_sems_lock);
+	for (int i = 0; i < NAMED_SEMS; i++)
+		if (!named_sems[i].g) { named_sems[i].g = g = gmalloc(4); named_sems[i].h = h; break; }
+	pthread_mutex_unlock(&named_sems_lock);
+	if (!g) { sem_close(h); errno = ENFILE; RET(0xffffffffu); return; }
+	RET(g);
+}
+static void t_sem_close(uint32_t *args, struct hres *r)
+{
+	sem_t *h = NULL;
+	pthread_mutex_lock(&named_sems_lock);
+	for (int i = 0; i < NAMED_SEMS; i++)
+		if (named_sems[i].g == A(0)) { h = named_sems[i].h; gfree(named_sems[i].g); named_sems[i].g = 0; break; }
+	pthread_mutex_unlock(&named_sems_lock);
+	if (!h) { errno = EINVAL; RET(0xffffffffu); return; }
+	RET(sem_close(h));
+}
+static void t_sem_wait(uint32_t *args, struct hres *r) { RET(sem_wait(host_sem(A(0)))); }
+static void t_sem_trywait(uint32_t *args, struct hres *r) { RET(sem_trywait(host_sem(A(0)))); }
+static void t_sem_post(uint32_t *args, struct hres *r) { RET(sem_post(host_sem(A(0)))); }
+static int w_sem_unlink(const char *name) { return sem_unlink(name); }
 static int w_sem_destroy(sem_t *s) { return sem_destroy(s); }
 static int w_poll(struct pollfd *f, uint32_t n, int t) { return poll(f, n, t); }
 static void t_setcancelstate(uint32_t *args, struct hres *r)
@@ -983,7 +1047,6 @@ static void t_malloc_get_all_zones(uint32_t *args, struct hres *r)
 	if (A(3)) *(uint32_t *)G2H(A(3)) = 0;
 	RET(0);
 }
-static int w_RunCurrentEventLoop(double t) { return (int)RunCurrentEventLoop(t); }
 static int w_mkstemp(char *t) { return mkstemp(t); }
 static void w_swab(const void *a, void *b, int n) { swab(a, b, n); }
 static int w_fchdir(int fd) { return fchdir(fd); }
@@ -1132,6 +1195,51 @@ static void t_InstallEventHandler(uint32_t *args, struct hres *r)
 	if (A(5)) U32(A(5)) = hobj_wrap(ref);
 	RET(rc);
 }
+// Event loop timers call the program's function with (timer, userData). The
+// host timer's context lives until RemoveEventLoopTimer.
+struct gtimer { g32 fn, ud; EventLoopTimerRef host; struct gtimer *next; };
+static struct gtimer *gtimers;
+static pthread_mutex_t gtimers_lock = PTHREAD_MUTEX_INITIALIZER;
+static void call_guest_timer(EventLoopTimerRef timer, void *p)
+{
+	struct gtimer *t = p;
+	gcall(t->fn, 2, hobj_wrap(timer), t->ud);
+}
+// (loop, double fireDelay, double interval, UPP, userData, *outTimer)
+static void t_InstallEventLoopTimer(uint32_t *args, struct hres *r)
+{
+	double delay, interval;
+	memcpy(&delay, args + 1, 8);
+	memcpy(&interval, args + 3, 8);
+	if (!A(5)) { RET(paramErr); return; }
+	struct gtimer *t = calloc(1, sizeof *t);
+	t->fn = A(5);
+	t->ud = A(6);
+	OSStatus rc = InstallEventLoopTimer(hobj_unwrap(A(0)), delay, interval, call_guest_timer, t, &t->host);
+	if (rc) { free(t); RET(rc); return; }
+	pthread_mutex_lock(&gtimers_lock);
+	t->next = gtimers;
+	gtimers = t;
+	pthread_mutex_unlock(&gtimers_lock);
+	if (A(7)) U32(A(7)) = hobj_wrap(t->host);
+	RET(noErr);
+}
+static void t_RemoveEventLoopTimer(uint32_t *args, struct hres *r)
+{
+	EventLoopTimerRef timer = hobj_unwrap(A(0));
+	OSStatus rc = RemoveEventLoopTimer(timer);
+	pthread_mutex_lock(&gtimers_lock);
+	for (struct gtimer **slot = &gtimers; *slot; slot = &(*slot)->next)
+		if ((*slot)->host == timer) {
+			struct gtimer *gone = *slot;
+			*slot = gone->next;
+			free(gone);
+			break;
+		}
+	pthread_mutex_unlock(&gtimers_lock);
+	RET(rc);
+}
+
 static EventTargetRef w_GetApplicationEventTarget(void) { return GetApplicationEventTarget(); }
 static EventQueueRef w_GetMainEventQueue(void) { return GetMainEventQueue(); }
 static uint32_t w_GetEventClass(EventRef e) { return GetEventClass(e); }
@@ -1139,12 +1247,41 @@ static uint32_t w_GetEventKind(EventRef e) { return GetEventKind(e); }
 static int w_RemoveEventHandler(EventHandlerRef h) { return RemoveEventHandler(h); }
 static int w_CallNextEventHandler(EventHandlerCallRef c, EventRef e) { return CallNextEventHandler(c, e); }
 // (event, name, desiredType, *actualType, bufferSize, *actualSize (ByteCount), data)
+// A parameter that is itself a pointer is 4 bytes for the program and 8 for
+// the host: object handles and plain pointers are converted. (From the
+// DiRT 3 launcher by PipeKnight.)
 static void t_GetEventParameter(uint32_t *args, struct hres *r)
 {
 	ByteCount n = 0;
 	EventParamType t = 0;
-	OSStatus rc = GetEventParameter(hobj_unwrap(A(0)), A(1), A(2), A(3) ? &t : NULL, A(4), A(5) ? &n : NULL,
+	EventRef event = hobj_unwrap(A(0));
+	EventParamType wanted = A(2);
+	if (wanted == typeWildCard &&
+	    GetEventParameter(event, A(1), wanted, &t, 0, NULL, NULL) == noErr)
+		wanted = t;
+	OSStatus rc;
+	if (wanted == typeHIPoint || wanted == typeHISize) {
+		// two CGFloats: doubles on the host, floats for the program
+		CGFloat v[2] = { 0, 0 };
+		if (A(6) && A(4) < 8) { RET(paramErr); return; }
+		rc = GetEventParameter(event, A(1), wanted, &t, sizeof v, &n, v);
+		if (rc == noErr) {
+			if (A(6)) { float *o = G2H(A(6)); o[0] = (float)v[0]; o[1] = (float)v[1]; }
+			n = 8;
+		}
+	} else if (wanted == typeHIObjectRef || wanted == typeVoidPtr || wanted == typeWindowRef) {
+		void *pointer = NULL;
+		if (A(6) && A(4) < sizeof(g32)) { RET(paramErr); return; }
+		rc = GetEventParameter(event, A(1), wanted, &t, sizeof pointer, &n, &pointer);
+		if (rc == noErr) {
+			if (wanted == typeVoidPtr && (uintptr_t)pointer >= LOW_END) { RET(paramErr); return; }
+			if (A(6)) U32(A(6)) = wanted == typeVoidPtr ? H2G(pointer) : pointer ? hobj_wrap(pointer) : 0;
+			n = sizeof(g32);
+		}
+	} else {
+		rc = GetEventParameter(event, A(1), A(2), A(3) ? &t : NULL, A(4), A(5) ? &n : NULL,
 					A(6) ? G2H(A(6)) : NULL);
+	}
 	if (A(3)) U32(A(3)) = t;
 	if (A(5)) U32(A(5)) = (uint32_t)n;
 	RET(rc);
@@ -1152,18 +1289,330 @@ static void t_GetEventParameter(uint32_t *args, struct hres *r)
 static int w_GetFrontProcess(ProcessSerialNumber *p) { return GetFrontProcess(p); }
 static int w_SameProcess(const ProcessSerialNumber *a, const ProcessSerialNumber *b, Boolean *res) { return SameProcess(a, b, res); }
 static CFDictionaryRef w_ProcessInformationCopyDictionary(const ProcessSerialNumber *p, uint32_t m) { return ProcessInformationCopyDictionary(p, m); }
-static int w_SetEventParameter(EventRef e, uint32_t name, uint32_t type, uint32_t size, const void *data) { return SetEventParameter(e, name, type, size, data); }
+static int w_SetEventParameter(EventRef e, uint32_t name, uint32_t type, uint32_t size, const void *data)
+{
+	if (type == typeHIObjectRef || type == typeVoidPtr) {
+		if (size != sizeof(g32) || !data) return paramErr;
+		g32 address;
+		memcpy(&address, data, sizeof address);
+		void *pointer = type == typeHIObjectRef ? hobj_unwrap(address) : G2H(address);
+		return SetEventParameter(e, name, type, sizeof pointer, &pointer);
+	}
+	return SetEventParameter(e, name, type, size, data);
+}
+
+// ---- HIObject ----------------------------------------------------------------
+// A subclass has one handler for construction and for every later event of
+// its instances. Carbon calls it with the user data the class was registered
+// with, then with whatever each instance stored for itself while it was
+// constructed, so there is no fixed slot to keep the program handler in:
+// each registered class gets its own host entry point (a libffi closure).
+// (From the DiRT 3 launcher by PipeKnight.)
+static void t_HIObjectCreate(uint32_t *args, struct hres *r)
+{
+	if (!A(2)) { RET(paramErr); return; }
+	HIObjectRef object = NULL;
+	OSStatus status = HIObjectCreate(hobj_unwrap(A(0)), hobj_unwrap(A(1)), &object);
+	if (status == noErr) U32(A(2)) = hobj_wrap(object);
+	RET(status);
+}
+
+struct hi_constructor {
+	ffi_cif signature;
+	ffi_closure *closure;
+	g32 guest_handler;
+};
+
+static void call_hi_constructor(ffi_cif *signature, void *result, void **args, void *context)
+{
+	const struct hi_constructor *bridge = context;
+	EventHandlerCallRef call = *(EventHandlerCallRef *)args[0];
+	EventRef event = *(EventRef *)args[1];
+	uintptr_t data = (uintptr_t)*(void **)args[2];
+	if (data >= LOW_END) die("HIObject callback data outside guest address space");
+	*(ffi_sarg *)result = (OSStatus)gcall(bridge->guest_handler, 3,
+		hobj_wrap(call), hobj_wrap(event), (g32)data);
+}
+
+static void t_HIObjectRegisterSubclass(uint32_t *args, struct hres *r)
+{
+	// classID, baseClassID, options, handler, count, *event types, constructData, *class
+	static ffi_type *types[] = { &ffi_type_pointer, &ffi_type_pointer, &ffi_type_pointer };
+	struct hi_constructor *bridge = NULL;
+	void *entry = NULL;
+	if (A(3)) {
+		bridge = calloc(1, sizeof *bridge);
+		if (!bridge) { RET(memFullErr); return; }
+		bridge->guest_handler = A(3);
+		bridge->closure = ffi_closure_alloc(sizeof(ffi_closure), &entry);
+		if (!bridge->closure ||
+		    ffi_prep_cif(&bridge->signature, FFI_DEFAULT_ABI, 3, &ffi_type_sint32, types) != FFI_OK ||
+		    ffi_prep_closure_loc(bridge->closure, &bridge->signature, call_hi_constructor, bridge, entry) != FFI_OK) {
+			if (bridge->closure) ffi_closure_free(bridge->closure);
+			free(bridge);
+			RET(memFullErr);
+			return;
+		}
+	}
+	HIObjectClassRef class_ref = NULL;
+	OSStatus status = HIObjectRegisterSubclass(hobj_unwrap(A(0)), hobj_unwrap(A(1)),
+		A(2), (EventHandlerUPP)entry, A(4), A(5) ? G2H(A(5)) : NULL, A(6) ? G2H(A(6)) : NULL, &class_ref);
+	if (status == noErr) {
+		if (A(7)) U32(A(7)) = hobj_wrap(class_ref);
+		// Carbon keeps the entry point for as long as the class is registered
+	} else if (bridge) {
+		ffi_closure_free(bridge->closure);
+		free(bridge);
+	}
+	RET(status);
+}
+
+// Events the program makes itself and sends to a target: real ones, so its
+// handlers run. (From the DiRT 3 launcher by PipeKnight.)
+static void t_CreateEvent(uint32_t *args, struct hres *r)
+{
+	// allocator, class, kind, EventTime (a double: two words), attributes, *event
+	if (!A(6)) { RET(paramErr); return; }
+	EventTime time;
+	memcpy(&time, args + 3, sizeof time);
+	EventRef event = NULL;
+	OSStatus status = CreateEvent(hobj_unwrap(A(0)), A(1), A(2), time, A(5), &event);
+	if (status == noErr) U32(A(6)) = hobj_wrap(event);
+	RET(status);
+}
+static void w_ReleaseEvent(EventRef event) { if (event) ReleaseEvent(event); }
+
+// FindFolder answers with a volume number (2 bytes) and a folder ID (4 bytes),
+// which have the same sizes on the host. (From the DiRT 3 launcher by PipeKnight.)
+static int w_FindFolder(int32_t volume, uint32_t folder, uint32_t create, int16_t *out_volume, int32_t *out_directory)
+{
+	return FindFolder((FSVolumeRefNum)volume, folder, create != 0, out_volume, out_directory);
+}
+
+// ---- Process Manager -------------------------------------------------------
+// GetProcessInformation fills a record whose i386 layout has 4-byte pointers
+// and, for the application, an FSSpec (volume, parent folder, Pascal name)
+// that the host no longer makes. A program asking about itself is told about
+// its own executable and bundle, not about mac32. (From the DiRT 3 launcher
+// by PipeKnight.)
+struct process_info32 {
+	uint32_t length;
+	g32 name;
+	ProcessSerialNumber number;
+	uint32_t type, signature, mode;
+	g32 location;
+	uint32_t size, free_mem;
+	ProcessSerialNumber launcher;
+	uint32_t launch_date, active_time;
+	g32 app_spec;
+	uint32_t temp_mem, purgeable_temp_mem;
+};
+
+static OSErr encode_process_spec(const FSRef *ref, g32 out)
+{
+	FSCatalogInfo catalog = {0};
+	HFSUniStr255 name;
+	OSErr status = FSGetCatalogInfo(ref, kFSCatInfoVolume | kFSCatInfoParentDirID,
+		&catalog, &name, NULL, NULL);
+	if (status) return status;
+	CFStringRef string = CFStringCreateWithCharacters(NULL, name.unicode, name.length);
+	if (!string) return memFullErr;
+	unsigned char *spec = G2H(out);
+	Boolean ok = CFStringGetPascalString(string, spec + 6, 64, kCFStringEncodingMacRoman);
+	CFRelease(string);
+	if (!ok) return paramErr;
+	memcpy(spec, &catalog.volume, 2);
+	memcpy(spec + 2, &catalog.parentDirID, 4);
+	return noErr;
+}
+
+
+
+static void t_GetProcessInformation(uint32_t *args, struct hres *r)
+{
+	const ProcessSerialNumber *psn = A(0) ? G2H(A(0)) : NULL;
+	struct process_info32 *guest = A(1) ? G2H(A(1)) : NULL;
+	const uint32_t ordinary = offsetof(struct process_info32, temp_mem);
+	if (!psn || !guest || (guest->length != ordinary && guest->length != sizeof *guest)) {
+		RET(paramErr);
+		return;
+	}
+	Str31 name;
+	FSRef app;
+	ProcessInfoExtendedRec host = {
+		.processInfoLength = guest->length == ordinary ? sizeof(ProcessInfoRec) : sizeof host,
+		.processName = guest->name ? name : NULL,
+		.processAppRef = guest->app_spec ? &app : NULL,
+	};
+	OSErr status = GetProcessInformation(psn, (ProcessInfoRec *)&host);
+	if (status) { RET(status); return; }
+
+	extern void *guest_main_cfbundle(void);
+	Boolean self = psn->highLongOfPSN == 0 && psn->lowLongOfPSN == kCurrentProcess;
+	if (self && guest->name) {
+		const char *path = macho_image_name(0);
+		const char *leaf = path ? strrchr(path, '/') : NULL;
+		if (leaf) {
+			size_t length = strnlen(leaf + 1, sizeof name - 1);
+			name[0] = (unsigned char)length;
+			memcpy(name + 1, leaf + 1, length);
+		}
+	}
+	CFBundleRef bundle = self ? guest_main_cfbundle() : NULL;
+	if (bundle) {
+		CFBundleGetPackageInfo(bundle, &host.processType, &host.processSignature);
+		if (guest->app_spec) {
+			CFURLRef url = CFBundleCopyBundleURL(bundle);
+			if (url) {
+				CFURLGetFSRef(url, &app);
+				CFRelease(url);
+			}
+		}
+	}
+	if (guest->app_spec && (status = encode_process_spec(&app, guest->app_spec))) {
+		RET(status);
+		return;
+	}
+	if (guest->name) memcpy(G2H(guest->name), name, (size_t)name[0] + 1);
+	guest->number = host.processNumber;
+	guest->type = host.processType;
+	guest->signature = host.processSignature;
+	guest->mode = host.processMode;
+	guest->location = (uintptr_t)host.processLocation < LOW_END ? H2G(host.processLocation) : 0;
+	guest->size = host.processSize;
+	guest->free_mem = host.processFreeMem;
+	guest->launcher = host.processLauncher;
+	guest->launch_date = host.processLaunchDate;
+	guest->active_time = host.processActiveTime;
+	if (guest->length == sizeof *guest) {
+		guest->temp_mem = host.processTempMemTotal;
+		guest->purgeable_temp_mem = host.processPurgeableTempMemTotal;
+	}
+	RET(noErr);
+}
+
+// ---- Mouse tracking, TSM documents, Delay ---------------------------------------
+// TrackMouseLocationWithOptions(port, options, timeout, *point, *modifiers, *result):
+// the mouse position (global, top-left origin), the modifiers, and whether the
+// button is still down; waits a little so a tracking loop does not spin
+static void t_TrackMouseLocationWithOptions(uint32_t *args, struct hres *r)
+{
+	double timeout;
+	memcpy(&timeout, args + 2, 8);
+	if (timeout > 0) usleep((useconds_t)((timeout < 0.01 ? timeout : 0.01) * 1e6));
+	CGEventRef e = CGEventCreate(NULL);
+	CGPoint p = e ? CGEventGetLocation(e) : CGPointZero;
+	if (e) CFRelease(e);
+	if (A(4)) { int16_t *pt = G2H(A(4)); pt[0] = (int16_t)p.y; pt[1] = (int16_t)p.x; }
+	if (A(5)) *(uint32_t *)G2H(A(5)) = GetCurrentEventKeyModifiers();
+	Boolean down = CGEventSourceButtonState(kCGEventSourceStateCombinedSessionState, kCGMouseButtonLeft);
+	if (A(6)) *(uint16_t *)G2H(A(6)) = down ? kMouseTrackingMouseDragged : kMouseTrackingMouseReleased;
+	RET(noErr);
+}
+// Text Services Manager documents: Cocoa handles text input, so a document
+// is only a token for the program
+static void t_NewTSMDocument(uint32_t *args, struct hres *r)
+{
+	static uint32_t next = 0x7453;	// 'tS'
+	if (A(2)) *(uint32_t *)G2H(A(2)) = __sync_add_and_fetch(&next, 1);
+	RET(noErr);
+}
+static void t_noop_ok(uint32_t *args, struct hres *r) { (void)args; RET(noErr); }
+static void t_Delay(uint32_t *args, struct hres *r)
+{
+	(void)r;
+	usleep((useconds_t)((uint64_t)A(0) * 1000000 / 60));
+	if (A(1)) *(uint32_t *)G2H(A(1)) = TickCount();
+}
+
+// ---- CFNotificationCenter observers with the program's callback -----------------------
+struct gobserver { g32 fn, observer, center; };
+static void observer_cb(CFNotificationCenterRef center, void *ud, CFNotificationName name, const void *object, CFDictionaryRef info)
+{
+	(void)center;
+	struct gobserver *o = ud;
+	gcall(o->fn, 5, o->center, o->observer, name ? hobj_wrap((void *)name) : 0,
+	      object ? hobj_wrap((void *)object) : 0, info ? hobj_wrap((void *)info) : 0);
+}
+// AddObserver(center, observer, callback, name, object, suspensionBehavior)
+static void t_CFNotificationCenterAddObserver(uint32_t *args, struct hres *r)
+{
+	(void)r;
+	struct gobserver *o = calloc(1, sizeof *o);
+	*o = (struct gobserver){ A(2), A(1), A(0) };
+	CFNotificationCenterAddObserver(hobj_unwrap(A(0)), o, observer_cb, A(3) ? hobj_unwrap(A(3)) : NULL,
+					A(4) ? hobj_unwrap(A(4)) : NULL, (CFNotificationSuspensionBehavior)A(5));
+}
+static void w_CFNotificationCenterPostNotification(CFNotificationCenterRef c, CFStringRef name, const void *object,
+						   CFDictionaryRef info, uint32_t now)
+{
+	CFNotificationCenterPostNotification(c, name, object, info, now & 0xff);
+}
+// CFPropertyListCreateWithData(alloc, data, options, *format, *error): the
+// format is a CFIndex (4 bytes on i386)
+static void t_CFPropertyListCreateWithData(uint32_t *args, struct hres *r)
+{
+	CFPropertyListFormat format = 0;
+	CFErrorRef error = NULL;
+	CFPropertyListRef p = CFPropertyListCreateWithData(A(0) ? hobj_unwrap(A(0)) : NULL, hobj_unwrap(A(1)), A(2),
+							   A(3) ? &format : NULL, A(4) ? &error : NULL);
+	if (A(3)) *(int32_t *)G2H(A(3)) = (int32_t)format;
+	if (A(4)) *(g32 *)G2H(A(4)) = error ? hobj_wrap((void *)error) : 0;
+	RET(p ? hobj_wrap((void *)p) : 0);
+}
+
+// GetProcessBundleLocation for this process is the program's bundle, not
+// mac32's (for a program without one, its executable). Feral games look for
+// their data folder next to it.
+static void t_GetProcessBundleLocation(uint32_t *args, struct hres *r)
+{
+	const ProcessSerialNumber *psn = A(0) ? G2H(A(0)) : NULL;
+	FSRef *location = A(1) ? G2H(A(1)) : NULL;
+	if (!psn || !location) { RET(paramErr); return; }
+	ProcessSerialNumber me = { 0, kCurrentProcess };
+	Boolean self = psn->highLongOfPSN == 0 && psn->lowLongOfPSN == kCurrentProcess;
+	if (!self && !GetCurrentProcess(&me)) SameProcess(psn, &me, &self);
+	if (!self) { RET(GetProcessBundleLocation(psn, location)); return; }
+
+	extern void *guest_main_cfbundle(void);
+	extern Boolean guest_has_bundle(void);
+	CFURLRef url = NULL;
+	if (guest_has_bundle()) url = CFBundleCopyBundleURL(guest_main_cfbundle());
+	else {
+		const char *path = macho_image_name(0);
+		if (path) url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)path, (CFIndex)strlen(path), false);
+	}
+	Boolean found = url && CFURLGetFSRef(url, location);
+	if (url) CFRelease(url);
+	RET(found ? noErr : fnfErr);
+}
 
 static struct hfn legacy_fns[] = {
+	R("_TrackMouseLocationWithOptions", t_TrackMouseLocationWithOptions), R("_NewTSMDocument", t_NewTSMDocument),
+	R("_DeleteTSMDocument", t_noop_ok), R("_Delay", t_Delay),
+	R("_CFNotificationCenterAddObserver", t_CFNotificationCenterAddObserver),
+	G("_CFNotificationCenterPostNotification", w_CFNotificationCenterPostNotification, "v:ooooB"),
+	R("_CFPropertyListCreateWithData", t_CFPropertyListCreateWithData),
 	R("_tcgetattr", t_tcgetattr), R("_tcsetattr", t_tcsetattr),
 	R("_fstatvfs", t_fstatvfs), R("_statvfs", t_statvfs),
 	R("_NewEventHandlerUPP", t_upp_identity), R("_DisposeEventHandlerUPP", t_nothing),
 	R("_InstallEventHandler", t_InstallEventHandler),
+	R("_InstallEventLoopTimer", t_InstallEventLoopTimer), R("_RemoveEventLoopTimer", t_RemoveEventLoopTimer),
+	R("_HIObjectCreate", t_HIObjectCreate), R("_HIObjectRegisterSubclass", t_HIObjectRegisterSubclass),
+	G("_HIObjectCopyClassID", HIObjectCopyClassID, "o:o"), G("_HIObjectGetEventTarget", HIObjectGetEventTarget, "o:o"),
+	R("_CreateEvent", t_CreateEvent), G("_RetainEvent", RetainEvent, "o:o"),
+	G("_ReleaseEvent", w_ReleaseEvent, "v:o"), G("_GetEventTime", GetEventTime, "d:o"),
+	G("_GetEventDispatcherTarget", GetEventDispatcherTarget, "o:"),
+	G("_SendEventToEventTarget", SendEventToEventTarget, "i:oo"),
+	G("_AddEventTypesToHandler", AddEventTypesToHandler, "i:oup"),
+	G("_RemoveEventTypesFromHandler", RemoveEventTypesFromHandler, "i:oup"),
 	G("_GetApplicationEventTarget", w_GetApplicationEventTarget, "o:"), G("_GetMainEventQueue", w_GetMainEventQueue, "o:"),
 	G("_GetEventClass", w_GetEventClass, "u:o"), G("_GetEventKind", w_GetEventKind, "u:o"),
 	G("_RemoveEventHandler", w_RemoveEventHandler, "i:o"), G("_CallNextEventHandler", w_CallNextEventHandler, "i:oo"),
 	G("_GetFrontProcess", w_GetFrontProcess, "i:p"), G("_SameProcess", w_SameProcess, "i:ppp"),
 	G("_ProcessInformationCopyDictionary", w_ProcessInformationCopyDictionary, "o:pu"),
+	G("_FindFolder", w_FindFolder, "i:iuupp"),
+	R("_GetProcessInformation", t_GetProcessInformation), R("_GetProcessBundleLocation", t_GetProcessBundleLocation),
 	R("_GetEventParameter", t_GetEventParameter), G("_SetEventParameter", w_SetEventParameter, "i:ouuup"),
 	G("_geteuid", w_geteuid, "u:"), G("_getgid", w_getgid, "u:"), G("_getegid", w_getegid, "u:"), G("_setuid", w_setuid, "i:u"),
 	G("_stpcpy", w_stpcpy, "u:up"), R("_strsep", t_strsep),
@@ -1182,10 +1631,6 @@ static struct hfn legacy_fns[] = {
 	D("_kCFPreferencesCurrentApplication", 4, init_cfprefs_app), D("_in6addr_any", 16, init_in6addr_any),
 	G("_inet_pton", w_inet_pton, "i:ipp"), R("_inet_ntop", t_inet_ntop), G("_if_nametoindex", w_if_nametoindex, "u:p"),
 	G("_socketpair", w_socketpair, "i:iiip"), G("_socketpair$UNIX2003", w_socketpair, "i:iiip"),
-	R("_sem_open", t_sem_open),
-	G("_sem_close", sem_close, "i:p"),
-	G("_sem_trywait", sem_trywait, "i:p"),
-	G("_AudioHardwareGetPropertyInfo", AudioHardwareGetPropertyInfo, "i:upp"),
 	R("_semaphore_create", m32_semaphore_create),
 	G("_semaphore_destroy", semaphore_destroy, "i:uu"),
 	G("_semaphore_wait", semaphore_wait, "i:u"),
@@ -1193,14 +1638,13 @@ static struct hfn legacy_fns[] = {
 	G("_semaphore_signal_all", semaphore_signal_all, "i:u"),
 	R("_semaphore_timedwait", m32_semaphore_timedwait),
 	G("_semaphore_wait_signal", semaphore_wait_signal, "i:uu"),
-	R("_AudioHardwareAddPropertyListener", m32_audio_add_listener),
-	G("_sem_unlink", sem_unlink, "i:p"),
 	R("_aglQueryRendererInfoForCGDirectDisplayIDs", m32_agl_query),
 	R("_aglDescribeRenderer", m32_agl_describe),
 	R("_aglNextRendererInfo", m32_agl_next),
 	R("_aglDestroyRendererInfo", m32_agl_destroy),
-	G("_sem_init", w_sem_init, "i:piu"), G("_sem_wait", w_sem_wait, "i:p"), G("_sem_wait$UNIX2003", w_sem_wait, "i:p"),
-	G("_sem_post", w_sem_post, "i:p"), G("_sem_destroy", w_sem_destroy, "i:p"),
+	G("_sem_init", w_sem_init, "i:piu"), R("_sem_wait", t_sem_wait), R("_sem_wait$UNIX2003", t_sem_wait),
+	R("_sem_post", t_sem_post), G("_sem_destroy", w_sem_destroy, "i:p"), R("_sem_trywait", t_sem_trywait),
+	R("_sem_open", t_sem_open), R("_sem_close", t_sem_close), G("_sem_unlink", w_sem_unlink, "i:p"),
 	G("_poll", w_poll, "i:pui"), G("_poll$UNIX2003", w_poll, "i:pui"),
 	R("_pthread_setcancelstate", t_setcancelstate), R("_pthread_setcancelstate$UNIX2003", t_setcancelstate),
 	R("_pthread_testcancel", t_testcancel), R("_pthread_testcancel$UNIX2003", t_testcancel),
@@ -1214,7 +1658,6 @@ static struct hfn legacy_fns[] = {
 	G("_mlock", w_mlock, "i:pu"), G("_munlock", w_munlock, "i:pu"), G("_madvise", w_madvise, "i:pui"), G("_mkstemp", w_mkstemp, "i:p"),
 	R("_if_indextoname", t_if_indextoname), G("_inet_net_pton", w_inet_net_pton, "i:ippu"), R("_getservbyport", t_getservbyport),
 	R("_malloc_default_zone", t_zero), R("_malloc_get_all_zones", t_malloc_get_all_zones), R("_malloc_zone_print", t_nothing),
-	G("_RunCurrentEventLoop", w_RunCurrentEventLoop, "i:d"),
 	G("_swab", w_swab, "v:ppi"), G("_fchdir", w_fchdir, "i:i"), G("_setpriority", w_setpriority, "i:iui"),
 	G("_putenv", w_putenv, "i:p"), G("_putenv$UNIX2003", w_putenv, "i:p"), G("_link", w_link, "i:pp"),
 	G("___popcountsi2", w_popcount, "i:u"), G("_uname", w_uname, "i:p"), G("_srandomdev", w_srandomdev, "v:"),
@@ -1248,7 +1691,7 @@ static struct hfn legacy_fns[] = {
 	G("_CFURLGetFSRef", w_CFURLGetFSRef, "b:op"), G("_FSRefMakePath", w_FSRefMakePath, "i:ppu"),
 	G("_FSCompareFSRefs", w_FSCompareFSRefs, "i:pp"),
 	G("_FSCreateDirectoryUnicode", w_FSCreateDirectoryUnicode, "i:pupupppp"),
-	G("_FSGetCatalogInfo", w_FSGetCatalogInfo, "i:pupppp"), G("_FSSetCatalogInfo", w_FSSetCatalogInfo, "i:pup"),
+	G("_FSGetCatalogInfo", w_FSGetCatalogInfo, "i:pupppp"),
 	G("_FSpMakeFSRef", w_FSpMakeFSRef, "i:pp"),
 	G("_CGBitmapContextCreateImage", w_CGBitmapContextCreateImage, "o:o"), G("_CGImageRelease", w_CGImageRelease, "v:o"),
 	G("_CGContextSetInterpolationQuality", w_CGContextSetInterpolationQuality, "v:oi"),
@@ -1256,6 +1699,15 @@ static struct hfn legacy_fns[] = {
 	R("_CGImageCreateWithJPEGDataProvider", t_CGImageCreateWithJPEGDataProvider),
 	R("_CGImageCreateWithPNGDataProvider", t_CGImageCreateWithPNGDataProvider),
 	R("_CGContextDrawImage", t_CGContextDrawImage), R("_CGImageCreateWithImageInRect", t_CGImageCreateWithImageInRect),
+	R("_CGImageCreate", t_CGImageCreate), R("_CGContextSetLineDash", t_CGContextSetLineDash),
+	R("_CGPathMoveToPoint", t_CGPathMoveToPoint), R("_CGPathAddLineToPoint", t_CGPathAddLineToPoint),
+	R("_CGPathAddArcToPoint", t_CGPathAddArcToPoint),
+	G("_CGImageDestinationCreateWithURL", CGImageDestinationCreateWithURL, "o:ooio"),
+	G("_CGImageSourceGetCount", CGImageSourceGetCount, "i:o"),
+	D("_kCGImageDestinationLossyCompressionQuality", 4, init_lossy), D("_kCGImagePropertyTIFFDictionary", 4, init_tiff),
+	D("_kCGImagePropertyTIFFCompression", 4, init_tiff_compression), D("_kCGImagePropertyTIFFCopyright", 4, init_tiff_copyright),
+	D("_kCGImagePropertyTIFFDateTime", 4, init_tiff_date), D("_kCGImagePropertyTIFFDocumentName", 4, init_tiff_document),
+	D("_kCGImagePropertyTIFFImageDescription", 4, init_tiff_description), D("_kCGImagePropertyTIFFSoftware", 4, init_tiff_software),
 	R("_CMGetSystemProfile", t_CMGetSystemProfile), R("_CMCloseProfile", t_zero),
 	R("_CGDisplayRestoreColorSyncSettings", t_nothing),
 	G("_CGColorSpaceCreateWithPlatformColorSpace", w_CGColorSpaceCreateWithPlatformColorSpace, "o:p"),

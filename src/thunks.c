@@ -15,6 +15,7 @@
 #include <string.h>
 #include <stdarg.h>
 #include <pthread.h>
+#include <errno.h>
 #include <os/lock.h>
 #include <stdatomic.h>
 
@@ -425,8 +426,12 @@ void hostcall_dispatch(uint32_t idx, uint32_t *args, struct hres *r)
 		else
 			fprintf(stderr, "[call] %s from %#x (%s+%#x)\n", h->name, ret, w ? w : "?", off);
 	}
+	// The program may have written its errno, and may look at it again without
+	// calling __error(). OpenGL has no use for it.
+	if (t->guest_errno && !h->gl) errno = *t->guest_errno;
 	if (h->gl || glr_armed(t)) gl_call(h, t, args, r);
 	else hfn_call(h, args, r);
+	if (t->guest_errno && !h->gl) *t->guest_errno = errno;	// (asked for during the call: also)
 }
 
 void thunks_init(void)
@@ -442,9 +447,20 @@ void thunks_init(void)
 	thunks_ats_init();
 	thunks_steam_init();
 	thunks_zlib_init();
+	thunks_curl_init();
 	thunks_audio_init();
 	thunks_sndmgr_init();
 	thunks_openal_init();
+	thunks_legacy_crypto_init();
+	thunks_signals_init();
+	thunks_cf_streams_init();
+	thunks_carbon_menus_init();
+	thunks_carbon_windows_init();
+	thunks_avmedia_init();
+	thunks_file_manager_init();
+	thunks_apple_events_init();
+	thunks_carbon_alerts_init();
+	thunks_opencl_init();
 	thunks_apple2_init();
 	thunks_legacy_init();
 	thunks_cg_init();

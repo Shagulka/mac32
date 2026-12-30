@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
-"""Generate src/gl_thunks.c: a host thunk for every legacy OpenGL function in
+"""Generate src/gl_thunks.c: host thunks for legacy and core OpenGL functions in
 the macOS SDK headers, with i386 argument widths."""
 import re, subprocess, sys
 
 sdk = subprocess.run(['xcrun', '--show-sdk-path'], capture_output=True, text=True).stdout.strip()
-hdrs = [f'{sdk}/System/Library/Frameworks/OpenGL.framework/Headers/{h}' for h in ('gl.h', 'glext.h')]
+hdrs = [f'{sdk}/System/Library/Frameworks/OpenGL.framework/Headers/{h}'
+        for h in ('gl.h', 'glext.h', 'gl3.h', 'gl3ext.h')]
 src = '\n'.join(open(h).read() for h in hdrs)
 src = re.sub(r'/\*.*?\*/', '', src, flags=re.S)
+src = re.sub(r'(?m)^GLAPI\b', 'extern', src)
+src = re.sub(r'\bAPIENTRY\b', '', src)
 
 U = {'GLenum', 'GLbitfield', 'GLuint', 'GLushort', 'GLubyte', 'GLboolean', 'GLhandleARB', 'GLuint64EXT_unused'}
 I = {'GLint', 'GLsizei', 'GLshort', 'GLbyte', 'GLintptr', 'GLsizeiptr', 'GLintptrARB', 'GLsizeiptrARB', 'GLclampx', 'GLfixed'}
@@ -18,7 +21,8 @@ SPECIAL = {'glMapBuffer', 'glMapBufferARB', 'glUnmapBuffer', 'glUnmapBufferARB',
            'glGetBufferPointerv', 'glGetBufferPointervARB', 'glGetVertexAttribPointerv',
            'glGetVertexAttribPointervARB', 'glGetString', 'glGetStringi',
            'glShaderSource', 'glShaderSourceARB', 'glMultiDrawElements', 'glMultiDrawElementsEXT',
-           'glMultiDrawElementsBaseVertex', 'glTransformFeedbackVaryingsEXT', 'glGetAttachedObjectsARB',
+           'glMultiDrawElementsBaseVertex', 'glTransformFeedbackVaryings', 'glTransformFeedbackVaryingsEXT',
+           'glGetAttachedObjectsARB',
            'glGetPointervEXT', 'glGetTexParameterPointervAPPLE', 'glGetVertexAttribPointervNV',
            'glDeleteBuffers', 'glDeleteBuffersARB'}
 
@@ -48,6 +52,8 @@ for m in re.finditer(r'extern\s+([\w\s\*]+?)\s*\b(gl\w+)\s*\(([^)]*)\)\s*(?:OPEN
     if args and args != 'void':
         for a in args.split(','):
             a = re.sub(r'\[\d*\]', '*', a.strip())
+            if a.count('*') > 1:
+                ok = False; break
             a = re.sub(r'\b\w+$', '', a).strip() if not a.endswith('*') else a
             c = code(a)
             if c is None or c == 'v':

@@ -14,22 +14,23 @@ videos, mouse, keyboard, saves and Steam.
 
 ## What runs
 
-| App | Status |
-|---|---|
-| The Walking Dead (Season 1, Steam) & Telltale Tool games | Plays cleanly at locked 60 base / 120 FG FPS on Apple Silicon. Universal Telltale Tool engine patch adds MetalFX/AA/FG/3D-Only/Render Scale/Full Screen/FPS/HUD straight into Graphics Settings, fixes blocky Mac PCF shadows, batches foliage micro-draws, fixes WASD & non-Latin layouts, and skips startup logos & dead telemetry pings. |
-| Portal 2 (Steam) | Plays start to finish. Survives long sessions and quits cleanly. |
-| Half-Life (25th anniversary build) | Menu, New Game and maps work. |
-| Portal, Half-Life 2 (Nov 2024 Mac builds) | Menus and maps load. Valve's build cannot make fonts; mac32 patches that in memory (see [Game patches](#game-patches)). Sound and a full playthrough not tested. |
-| Counter-Strike 1.6 | Plays online on official VAC-secured servers, and on servers you host yourself. Some menu background tiles draw as black stripes. |
-| Counter-Strike: Source (last Mac build) | Does not run. Valve's last Mac download is inconsistent: its game code was built against an older engine library (`tier0`) than the one it ships with, so it cannot run on any Mac as downloaded. mac32 gets it as far as starting the game code (a launcher patch, Half-Life 2's borrowed `hl2_osx`, older Steam interfaces). |
-| MPEG Streamclip 1.9.3 beta 8 | Opens, plays, trims and converts MOV, MP4, DV and MPEG-1 files. Needs [Apple's QuickTime 7](#quicktime-7). MPEG-2 video does not play. The longest test so far is a ten-minute export. |
-| ScummVM 1.1.1 | Runs games: Beneath a Steel Sky plays its intro. |
-| Tux Paint 0.9.21 | Starts and draws its full interface. |
-| DOSBox 0.74 | Starts, draws the DOS prompt and starts its sound. Keyboard not tested yet. |
-| Celestia 1.6.1 | Loads its data and opens its window, then reports an error it has not shown yet. |
-| OpenTTD 1.1.5 | Runs and draws the game. Sound not tested yet; `-s null -m null` turns it off. |
-| VLC 1.1.12 | Loads all 268 plugins and shows its main window; cannot open files yet. |
-| Firefox 3.6.28 | Starts, then stops at the first old Carbon call mac32 does not have. |
+| App | Runs | What works | Limits |
+|---|---|---|---|
+| Portal 2 (Steam) | Yes | Plays start to finish: graphics, sound, videos, saves and Steam. | Portals can draw with odd graphics. |
+| Half-Life (25th anniversary build) | Yes | Menu, New Game and maps. | None known. |
+| Counter-Strike 1.6 | Yes | Plays online on official VAC-secured servers and on servers you host yourself. | Some menu background tiles draw as black stripes. |
+| The Walking Dead: Season 1 (Steam) and other Telltale games | Yes | Plays at 60 fps, or 120 with generated frames. Adds [Metal graphics settings](#metal-presenter-metalfx--frame-generation) to the game's menu. | Tested only by the author of this support. |
+| Celestia 1.6.1 | Yes | Loads its data and draws space. | None known. |
+| Portal, Half-Life 2 (Nov 2024 Mac builds) | Partly | Menus and maps. Valve's build cannot make fonts, so mac32 [patches that in memory](#game-patches). | Sound and a full playthrough not tested. |
+| MPEG Streamclip 1.9.3 beta 8 | Partly | Opens, plays, trims and converts MOV, MP4, DV and MPEG-1 files. Needs [Apple's QuickTime 7](#quicktime-7). | MPEG-2 video does not play. Longest export tested: ten minutes. |
+| ScummVM 1.1.1 | Partly | Runs games: Beneath a Steel Sky plays its intro. | Not tested past the intro. |
+| OpenTTD 1.1.5 | Partly | Runs and draws the game. | Sound not tested; `-s null -m null` turns it off. |
+| Tux Paint 0.9.21 | Partly | Starts and draws its full interface. | Not tested further. |
+| DOSBox 0.74 | Partly | Starts, draws the DOS prompt and starts its sound. | Keyboard not tested. |
+| VLC 1.1.12 | No | Loads all 268 plugins and shows its main window. | Cannot open files yet. |
+| Half-Life 2, Portal (Nov 25 2024 Mac builds), Portal 2 (last Mac build) | `libvstdlib.dylib`, SHA-256 `0305b99d8d3c…` and `23197c1814e2…` | A worker thread waits for its three sources of work one after the other, up to 100 ms, and several jobs in a row wake one worker. | A worker sleeps until any job is added, and each job wakes one. From [32Silicon](https://github.com/JacksonDam/32Silicon) by Jackson Dam. |
+| Counter-Strike: Source (last Mac build) | No | Gets as far as starting the game code. | Valve's last Mac download mixes game code built for an older engine library (`tier0`) with a newer one, so it cannot run on any Mac as downloaded. |
+| Firefox 3.6.28 | No | Starts. | Stops at the first old Carbon call mac32 does not have. |
 
 Support for more apps is on the way. To see whether an app will run, use
 `mac32 check`: it lists the system calls the app needs that mac32 does not
@@ -186,6 +187,10 @@ all off.
 | Game | Library and build | What is wrong | What the patch does |
 |---|---|---|---|
 | Telltale Tool Engine (The Walking Dead S1/S2, The Wolf Among Us, Tales from the Borderlands, etc.) | Universal (`patches/telltale_engine.c`, dynamic symbol & call-site scan) | Legacy Mac builds suffer from broken `hlsl2glsl` PCF shadows (`vec4(step(..., Depths.x))`), 512x512 shadow maps, heavy unbatched foliage draw calls, 20s startup hangs on dead `ping telltalegames.com`, and no Retina/MetalFX/FG controls. | Dynamically upgrades shadow maps (512→1024, override via `MAC32_SHADOW_SIZE`), fixes PCF GLSL shaders, batches micro-draws (`MAC32_BATCH=1`), hooks 3D-only render scale & UI split, injects 8 Metal/FPS/HUD controls into in-game Graphics Settings, and skips legal/logo intros (`MAC32_SKIP_INTRO=0` to restore). |
+| Half-Life (25th anniversary build) | `valve/dlls/hl.dylib`, SHA-256 `dc1fa6aeb339…`, and `valve/cl_dlls/client.dylib`, SHA-256 `ad30fb6a7eff…` | The libraries mix code compiled with two layouts of the same classes, so parts of the game call the wrong function on each other's objects and maps crash. | Gives every class the newer layout. From [Valve32](https://github.com/vakesz/Valve32-MacOS) by Gabor Pinkova. |
+| Half-Life (25th anniversary build) | `hw.dylib`, SHA-256 `df2a9e439cd6…` | A sentence made of streamed sounds leaves its last file open. The next word is read from that file, into a shared block that is too small, and the engine crashes. | Closes the file and makes the block large enough for every channel. From [Valve32](https://github.com/vakesz/Valve32-MacOS) by Gabor Pinkova. |
+| Half-Life, Counter-Strike 1.6 (25th anniversary build) | `hw.dylib`, as above, and `valve/cl_dlls/gameui.dylib`, SHA-256 `c0366f1be3ee…` | The background layouts say `fit`, but the code only knows `scaled`, so the tiles of the menu and loading screens leave black gaps. | Treats both words the same. From [Valve32](https://github.com/vakesz/Valve32-MacOS) by Gabor Pinkova. |
+| Portal 2 (last Mac build) | `bin/osx32/materialsystem.dylib`, SHA-256 `04a4f0433979…`, and `libtogl.dylib` beside it, SHA-256 `4a2dce67e619…` | The code for a drawing thread is there, but the Mac build never allows it: its stand-in for Direct3D cannot take calls from two threads. | Allows it, and lets one thread at a time use the graphics device. `mat_queue_mode 0` in the console turns the thread off. From [Valve32](https://github.com/vakesz/Valve32-MacOS) by Gabor Pinkova; the need for turns, and which calls take them, from [32Silicon](https://github.com/JacksonDam/32Silicon) by Jackson Dam. |
 | Half-Life 2, Portal (Nov 25 2024 Mac builds) | `bin/vguimatsurface.dylib`, SHA-256 `6d5d9660de74…` | Font creation was compiled out: `CFontManager::CreateOrFindWin32Font` stores a NULL font and the next lookup crashes. The leftover `COSXFont` class does not match the font interface the rest of the library uses, so no font could ever be made. | Replaces that function with one that makes mac32's own fonts, drawn with CoreText (`src/srcfont.m`), and registers the game's own `.ttf` files. |
 | Counter-Strike: Source (last Mac build) | `bin/launcher.dylib`, SHA-256 `7e48beb8d372…` | `CSDLMgr::CreateHiddenGameWindow` creates the game window only with `-vulkan`, and `-vulkan` needs `shaderapivk`, which the Mac build does not ship. Without it the game stops with "Failed to create SDL window". | Makes it create the window in OpenGL mode too, with the OpenGL flag (two bytes). |
 
@@ -244,7 +249,8 @@ and the end of its log. To add support for a missing function, see
 - mac32 does not change anti-cheat. Counter-Strike 1.6 has played on VAC-secured
   servers; games that need an in-memory patch (see above) are best kept to
   servers without VAC, since VAC may treat changed game memory as tampering.
-- Signals are not delivered to 32-bit code.
+- Handlers for crashes (`SIGSEGV` and the like) are not called, and a handler cannot
+  leave with `longjmp`. Other signals arrive.
 - Portals can draw with odd graphics ([#5](https://github.com/Shagulka/mac32/issues/5)).
   Other open problems are in the [issues](https://github.com/Shagulka/mac32/issues).
 
@@ -257,6 +263,21 @@ later](COPYING); see [NOTICE](NOTICE).
 - Steam interface descriptions in `third_party/` come from
   [Steamworks.NET](https://github.com/rlabrecque/Steamworks.NET) (MIT); see
   `third_party/README.md`.
+- Several fixes, and most of the Half-Life and Portal 2 patches, come from
+  [Valve32](https://github.com/vakesz/Valve32-MacOS) by Gabor Pinkova
+  (GPL-3.0-or-later).
+- How two threads can share Portal 2's graphics device, the fix for the Source
+  engine's worker threads and the way signals are delivered come from
+  [32Silicon](https://github.com/JacksonDam/32Silicon) by Jackson Dam (MIT); see
+  `third_party/README.md`.
+- Carbon windows, menus, alerts and events, the File Manager, CoreFoundation
+  streams and much more come from
+  [Jayson Virissimo's fork](https://github.com/jaysonvirissimo/mac32), made for
+  Deus Ex: Human Revolution. Some of that is from the DiRT 3 launcher below.
+- The fixes for `errno`, older Steam saves and games by Feral come from the
+  [DiRT 3 launcher](https://github.com/PipeKnight/dirt3-apple-silicon-launcher)
+  by PipeKnight (GPL-3.0), those for `errno` also from
+  [Jayson Virissimo's fork](https://github.com/jaysonvirissimo/mac32).
 - The guest C++ runtime is built from LLVM libunwind and libc++abi
   (Apache-2.0 with LLVM exception).
 

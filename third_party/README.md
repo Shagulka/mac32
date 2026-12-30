@@ -8,6 +8,10 @@
 
   Their MIT license and copyright notice are in `LICENSE-Steamworks.NET.txt`.
 
+- `patches/portal2_drawing_thread.c` and `patches/source_workers.c` have code from 32Silicon by Jackson Dam (MIT,
+  https://github.com/JacksonDam/32Silicon). The license and copyright notice are in
+  `LICENSE-32Silicon.txt`.
+
 - `guest/cxxrt/build.sh` builds LLVM's libunwind and libc++abi (llvmorg-17.0.6,
   Apache-2.0 WITH LLVM-exception) for i386 from a checkout you provide; no LLVM
   source is kept in this repository.
