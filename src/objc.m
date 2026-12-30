@@ -500,11 +500,11 @@ static id objc_unwrap(g32 g)
 		if (gc) {
 			Class c = ensure_host_class(gc);
 			h = g == gc->meta ? object_getClass(c) : c;
-		} else if (is_block(g)) {
+		} else if (g >= 0x1000 && is_block(g)) {
 			pthread_mutex_unlock(&lk);
 			h = host_block_for(g);	// not cached: stack blocks reuse addresses
 			pthread_mutex_lock(&lk);
-		} else if (cfconst_isa && U32(g) == cfconst_isa) {
+		} else if (g >= 0x1000 && cfconst_isa && U32(g) == cfconst_isa) {
 			// CFSTR("...") constant in a guest image: {isa, flags, char *, length}
 			CFStringRef s = CFStringCreateWithBytes(NULL, G2H(U32(g + 8)), (CFIndex)U32(g + 12),
 								kCFStringEncodingUTF8, false);
@@ -724,6 +724,20 @@ static void call_host(id target, Class super_cls, SEL hsel, const char *selname,
 		}
 		r->rax = objc_wrap(ctx);
 		return;
+	}
+	// Old Cocoa/SDL2 code calls [win performSelector:@selector(setStyleMask:) withObject:(id)style]
+	// to invoke 10.6+ integer-taking selectors while compiling against the 10.5 SDK.
+	if (!super_cls && !strcmp(selname, "performSelector:withObject:") && ga[0]) {
+		const char *subsel = G2H(ga[0]);
+		SEL sub = sel_registerName(subsel);
+		NSMethodSignature *subsig = [target methodSignatureForSelector:sub];
+		if (subsig && subsig.numberOfArguments == 3) {
+			const char *at = skipq([subsig getArgumentTypeAtIndex:2]);
+			if (*at != '@' && *at != '#') {
+				call_host(target, NULL, sub, subsel, &ga[1], r, 0);
+				return;
+			}
+		}
 	}
 	if (!super_cls && m32_telltale_mode && !strcmp(selname, "setFullScreen") && [target isKindOfClass:[NSOpenGLContext class]]) {
 		m32_fs_enter(target);

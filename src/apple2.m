@@ -106,7 +106,10 @@ static void t_CGDisplayMoveCursorToPoint(uint32_t *args, struct hres *r)
 		RET(e);
 		return;
 	}
-	RET(CGDisplayMoveCursorToPoint(A(0), CGPointMake(x, y)));
+	CGError e = CGDisplayMoveCursorToPoint(A(0), CGPointMake(x, y));
+	if (m32_telltale_mode)
+		CGAssociateMouseAndMouseCursorPosition(true);
+	RET(e);
 }
 static void t_CGDisplayScreenSize(uint32_t *args, struct hres *r)
 {
@@ -325,6 +328,28 @@ static void t_CGDisplaySwitchToMode(uint32_t *args, struct hres *r)
 	}
 	RET(0);
 }
+static void t_CGDisplaySetDisplayMode(uint32_t *args, struct hres *r)
+{
+	CGDirectDisplayID disp = A(0);
+	CGDisplayModeRef mode = hobj_unwrap(A(1));
+	CFDictionaryRef opts = hobj_unwrap(A(2));
+	if (!m32_telltale_mode) {
+		RET(CGDisplaySetDisplayMode(disp, mode, opts));
+		return;
+	}
+	if (mode) {
+		int w = (int)CGDisplayModeGetWidth(mode);
+		int h = (int)CGDisplayModeGetHeight(mode);
+		CGRect cur = CGDisplayBounds(disp);
+		if (w > 0 && h > 0 && (w != (int)cur.size.width || h != (int)cur.size.height))
+			m32_fs_set_sdl_mode_size(w, h);
+		else
+			m32_fs_set_sdl_mode_size(0, 0);
+	} else {
+		m32_fs_set_sdl_mode_size(0, 0);
+	}
+	RET(0);
+}
 static void t_CGReleaseDisplays(uint32_t *args, struct hres *r)
 {
 	(void)args;
@@ -382,7 +407,7 @@ static struct hfn apple2_fns[] = {
 	G("_CGDisplayModeIsUsableForDesktopGUI", w_CGDisplayModeIsUsableForDesktopGUI, "i:o"),
 	R("_CGDisplayMoveCursorToPoint", t_CGDisplayMoveCursorToPoint),
 	R("_CGDisplayScreenSize", t_CGDisplayScreenSize),
-	G("_CGDisplaySetDisplayMode", CGDisplaySetDisplayMode, "i:uoo"),
+	R("_CGDisplaySetDisplayMode", t_CGDisplaySetDisplayMode),
 	G("_CGGetDisplayTransferByTable", CGGetDisplayTransferByTable, "i:uupppp"),
 	G("_CGGetOnlineDisplayList", CGGetOnlineDisplayList, "i:upp"),
 	D("_kCGDisplayShowDuplicateLowResolutionModes", 4, init_dupmodes),

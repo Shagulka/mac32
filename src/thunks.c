@@ -417,7 +417,14 @@ void hostcall_dispatch(uint32_t idx, uint32_t *args, struct hres *r)
 	struct hthread *t = hthread();
 	_Static_assert((RECENT_CALLS & (RECENT_CALLS - 1)) == 0, "RECENT_CALLS must be a power of two");
 	t->recent[t->calls++ & (RECENT_CALLS - 1)] = idx;
-	if (__builtin_expect(trace_calls, 0) && trace_match(h->name)) fprintf(stderr, "[call] %s\n", h->name);
+	if (__builtin_expect(trace_calls, 0) && trace_match(h->name)) {
+		g32 off = 0, ret = args[-1];
+		const char *w = macho_addr_name(ret, &off);
+		if (!strcmp(h->name, "_fopen") && args[0] > 0x1000 && args[0] < LOW_END)
+			fprintf(stderr, "[call] %s(\"%.200s\") from %#x (%s+%#x)\n", h->name, (const char *)G2H(args[0]), ret, w ? w : "?", off);
+		else
+			fprintf(stderr, "[call] %s from %#x (%s+%#x)\n", h->name, ret, w ? w : "?", off);
+	}
 	if (h->gl || glr_armed(t)) gl_call(h, t, args, r);
 	else hfn_call(h, args, r);
 }

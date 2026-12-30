@@ -11,6 +11,9 @@ int  m32_metal_wants_present(void);
 
 // Fullscreen bridge (replaces broken legacy NSOpenGLContext setFullScreen / CGDisplaySwitchToMode)
 void m32_fs_set_requested_size(int w, int h);
+void m32_fs_set_sdl_mode_size(int w, int h);
+void m32_enable_cmd_f_toggle(int on);
+int  m32_consume_fs_toggle(void);
 int  m32_fs_is_active(void);
 int  m32_fs_is_ctx(void *ns_opengl_context);
 void m32_fs_enter(void *ns_opengl_context);

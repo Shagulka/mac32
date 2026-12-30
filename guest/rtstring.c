@@ -371,8 +371,27 @@ size_t _ZNKSs4copyEPcmm(const void *s, char *out, size_t n, size_t pos)
 	memcpy(out, D(s) + pos, n);
 	return n;
 }
-// substr returns by value: hidden result pointer first
-void *_ZNKSs6substrEmm(void *ret, const void *s, size_t pos, size_t n) { _ZNSsC1ERKSsmm(ret, s, pos, n); return ret; }
+// substr returns std::string by value (non-trivial C++ class): on i386 Darwin ABI
+// the hidden result pointer is arg 0 and the callee MUST pop it with `ret $4`.
+static void *substr_char(void *ret, const void *s, size_t pos, size_t n) __attribute__((used));
+static void *substr_char(void *ret, const void *s, size_t pos, size_t n)
+{
+	_ZNSsC1ERKSsmm(ret, s, pos, n);
+	return ret;
+}
+__asm__(
+	".text\n"
+	".globl __ZNKSs6substrEmm\n"
+	"__ZNKSs6substrEmm:\n"
+	"\tsubl $12, %esp\n"
+	"\tpushl 28(%esp)\n"
+	"\tpushl 28(%esp)\n"
+	"\tpushl 28(%esp)\n"
+	"\tpushl 28(%esp)\n"
+	"\tcall _substr_char\n"
+	"\taddl $28, %esp\n"
+	"\tret $4\n"
+);
 size_t _ZNKSs4sizeEv(const void *s) { return R(s)->len; }
 size_t _ZNKSs6lengthEv(const void *s) { return R(s)->len; }
 int _ZNKSs5emptyEv(const void *s) { return R(s)->len == 0; }
@@ -505,7 +524,8 @@ int WK(7compareERKS2_)(const void *s, const void *o)
 	size_t a = R(s)->len, b = R(o)->len;
 	return cmp_len(cmp(D(s), D(o), a < b ? a : b, W), a, b);
 }
-void *WK(6substrEmm)(void *ret, const void *s, size_t pos, size_t n)
+static void *substr_wchar(void *ret, const void *s, size_t pos, size_t n) __attribute__((used));
+static void *substr_wchar(void *ret, const void *s, size_t pos, size_t n)
 {
 	size_t len = R(s)->len;
 	if (pos > len) mac32_guest_fatal("std::out_of_range", "wstring::substr");
@@ -513,5 +533,18 @@ void *WK(6substrEmm)(void *ret, const void *s, size_t pos, size_t n)
 	construct(ret, D(s) + pos * W, n, W);
 	return ret;
 }
+__asm__(
+	".text\n"
+	".globl __ZNKSbIwSt11char_traitsIwESaIwEE6substrEmm\n"
+	"__ZNKSbIwSt11char_traitsIwESaIwEE6substrEmm:\n"
+	"\tsubl $12, %esp\n"
+	"\tpushl 28(%esp)\n"
+	"\tpushl 28(%esp)\n"
+	"\tpushl 28(%esp)\n"
+	"\tpushl 28(%esp)\n"
+	"\tcall _substr_wchar\n"
+	"\taddl $28, %esp\n"
+	"\tret $4\n"
+);
 const char *_ZNKSs5beginEv(const void *s) { return D(s); }
 const char *_ZNKSs3endEv(const void *s) { return D(s) + R(s)->len; }
