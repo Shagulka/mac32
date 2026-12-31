@@ -170,10 +170,10 @@ For 32-bit OpenGL games on Apple Silicon and modern macOS, `src/metal_present.m`
 
 - **MetalFX Spatial Upscaler** (`MAC32_METAL_UPSCALE=0|1|2|3`): `OFF`, `1.5X Balanced` (`1`), `1.25X Performance` (`2`, with 1x UI blit & CAS), and `2X Native` (`3`).
 - **Metal Optical-Flow 2x Frame Generation** (`MAC32_METAL_FG=0|1|2`): `OFF`, `2X Fast` (`1`, single-direction 3-level pyramid), and `2X Quality` (`2`, bidirectional forward-backward occlusion-aware synthesis fused directly into the present shader). Runs on an async dual-queue `MTLEvent` pipeline paced for 120 Hz ProMotion.
-- **Metal FXAA & 3D-Only Split** (`MAC32_METAL_AA=1`, `MAC32_UI_SPLIT=1`, `MAC32_RENDER_SCALE=35..100`): applies anti-aliasing, upscaling, and frame generation to the 3D world while keeping UI/subtitles crisp at native resolution.
+- **Metal FXAA & 3D-Only Split** (`MAC32_METAL_AA=1`, `MAC32_UI_SPLIT=1`, `MAC32_RENDER_SCALE=35..100`): applies anti-aliasing, upscaling, and frame generation to the 3D world and leaves the UI and subtitles out of it.
 - **Borderless Native Fullscreen** (`MAC32_FULL_SCREEN=0|1|2`): replaces deprecated legacy `NSOpenGLContext -setFullScreen` / `CGDisplaySwitchToMode` with a borderless Retina fullscreen window supporting 16:9 (`0`), Full Mac Screen (`1`), and No-Notch (`2`).
 - **Precision FPS Limiter & 4-Line Telemetry HUD** (`MAC32_FPS_LIMIT=<N>`, `MAC32_HUD=1`): live FPS/frametime, resolution & active Metal modes, system CPU %, Apple Silicon GPU %, RAM (total + app), and Battery %, live Watts (`-XX.XW`/`+XX.XW`), and remaining time.
-- **Hotkeys** (Telltale games: `F6`–`F9` or `Ctrl+Opt+U/G/F/H`; other games with `MAC32_METAL=1`: `Ctrl+Opt+U/G/F/H` only so `F6`–`F9` quicksave/quickload stay untouched): cycle MetalFX (`F6`/`U`), cycle Frame Gen (`F7`/`G`), cycle FPS limit (`F8`/`F`), toggle HUD (`F9`/`H`).
+- **Hotkeys** (Telltale games: `F6`–`F9` or `Ctrl+Opt+U/G/F/H`; other games with `MAC32_METAL=1`: `Ctrl+Opt+U/G/F/H` only so `F6`–`F9` quicksave/quickload stay untouched): cycle MetalFX (`F6`/`U`), cycle Frame Gen (`F7`/`G`), cycle FPS limit (`F8`/`F`), toggle HUD (`F9`/`H`). In Telltale games `Cmd+Q` quits at once, even where the game ignores it, and in those built on SDL 2 `Cmd+F` switches between full screen and a window.
 - **Modern macOS Input Fixes**: local physical key-state tracking for `CGEventSourceKeyState` (works without Input Monitoring TCC on macOS 15+) and physical ANSI keyCode fallback so `WASD` and action keys work on non-Latin (e.g. Cyrillic) keyboard layouts.
 
 ## Game patches
@@ -210,6 +210,8 @@ once, answers 0 and goes on.
 | `MAC32_NSAPP_GUESS=0` | Do not switch NSApp to an NSApplication subclass just because a library defines one (use when a game's window events act oddly) |
 | `MAC32_GL_RING=0` | Send every OpenGL call to the host by itself instead of in batches (to tell a batching bug from another) |
 | `MAC32_GL_METAL=1` | Translate Telltale OpenGL 2.1 commands directly to Metal without Apple GLEngine |
+| `MAC32_UI_FULLRES=1` | Telltale games on a Retina screen: draw the menus and subtitles at full resolution, not half, with the 3D-only split |
+| `MAC32_PROF=1` | Log how long the steps of a frame take, and each slow frame (Metal presenter) |
 | `MAC32_FAST_MUTEX=0` | Use a host mutex for every guest mutex instead of 32-bit code (to tell a locking bug from another) |
 | `MAC32_QUICKTIME=folder` | Use Apple's [QuickTime 7](#quicktime-7) from this folder, the one that holds its `System/Library` |
 | `MAC32_MISSING=log` | Log each unsupported function once, answer 0 and go on, to list what a program needs. The program may then misbehave. |

@@ -808,7 +808,7 @@ static void call_host(id target, Class super_cls, SEL hsel, const char *selname,
 		NSMethodSignature *subsig = [target methodSignatureForSelector:sub];
 		if (subsig && subsig.numberOfArguments == 3) {
 			const char *at = skipq([subsig getArgumentTypeAtIndex:2]);
-			if (*at != '@' && *at != '#') {
+			if (!strchr("@#{(", *at)) {	// (withObject: has room for one word, not a struct)
 				call_host(target, NULL, sub, subsel, &ga[1], r, 0);
 				return;
 			}

@@ -23,12 +23,15 @@ extern void *glMapBufferRange(GLenum, GLintptr, GLsizeiptr, GLbitfield);
 extern void glFlushMappedBufferRange(GLenum, GLintptr, GLsizeiptr);
 extern unsigned char glUnmapBuffer(GLenum);
 extern void glDeleteBuffers(GLsizei, const GLuint *);
+extern void glGenFramebuffers(GLsizei, GLuint *);
+extern void glBindFramebuffer(GLenum, GLuint);
 
 enum {
 	kCGLPFAAccelerated = 73, kCGLPFAOpenGLProfile = 99, kCGLOGLPVersion_3_2_Core = 0x3200,
 	GL_VERSION = 0x1F02, GL_EXTENSIONS = 0x1F03, GL_NUM_EXTENSIONS = 0x821D,
 	GL_ARRAY_BUFFER = 0x8892, GL_DYNAMIC_DRAW = 0x88E8,
 	GL_MAP_READ_BIT = 1, GL_MAP_WRITE_BIT = 2, GL_MAP_INVALIDATE_RANGE_BIT = 4, GL_MAP_FLUSH_EXPLICIT_BIT = 0x10,
+	GL_FRAMEBUFFER = 0x8D40, GL_FRAMEBUFFER_BINDING = 0x8CA6, GL_INVALID_OPERATION = 0x502,
 };
 
 int main(void)
@@ -49,6 +52,17 @@ int main(void)
 	glGenVertexArrays(1, &array);
 	glBindVertexArray(array);
 	if (!array || glGetError()) return 5;
+
+	// framebuffers: bound, and a name that glGenFramebuffers did not make is refused
+	GLuint fbo = 0;
+	GLint bound = -1;
+	glGenFramebuffers(1, &fbo);
+	glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+	glGetIntegerv(GL_FRAMEBUFFER_BINDING, &bound);
+	if (!fbo || bound != (GLint)fbo || glGetError()) return 16;
+	glBindFramebuffer(GL_FRAMEBUFFER, fbo + 77);
+	if (glGetError() != GL_INVALID_OPERATION) return 17;
+	glBindFramebuffer(GL_FRAMEBUFFER, 0);
 
 	unsigned char data[256], back[256];
 	for (int i = 0; i < 256; i++) data[i] = (unsigned char)i;

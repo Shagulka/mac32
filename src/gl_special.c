@@ -434,19 +434,22 @@ static void t_glMapBuffer(uint32_t *args, struct hres *r)
 	void *h = glMapBuffer(A(0), A(1));
 	RET(shadow_map(A(0), h, 0, (uint32_t)size, A(1) != GL_WRITE_ONLY, A(1) != GL_READ_ONLY, !flushable));
 }
+// Batching reads vertices and indices from copies of its own. What the program
+// wrote to a mapped buffer goes there too: `off` is from the start of the mapping.
+static void copy_mapped(GLenum target, const struct mapping *m, uint32_t off, uint32_t n)
+{
+	uint8_t *copy = target == GL_ELEMENT_ARRAY_BUFFER ? m->ibo_copy : target == GL_ARRAY_BUFFER ? m->vbo_copy : NULL;
+	uint32_t bytes = target == GL_ELEMENT_ARRAY_BUFFER ? m->ibo_bytes : m->vbo_bytes;
+	if (m32_telltale_mode && m->write && copy && (uint64_t)m->off + off + n <= bytes)
+		memcpy(copy + m->off + off, (char *)G2H(m->shadow) + off, n);
+}
 static void t_glFlushMappedBufferRangeAPPLE(uint32_t *args, struct hres *r)
 {
 	(void)r;
 	struct mapping *m = mapping_for(A(0), 0);
 	if (!m) return;
 	memcpy((char *)m->host + A(1), (char *)G2H(m->shadow) + A(1), A(2));
-	if (m->write && m32_telltale_mode) {
-		uint64_t off = (uint64_t)m->off + (uint64_t)A(1);
-		if (A(0) == GL_ELEMENT_ARRAY_BUFFER && m->ibo_copy && off + (uint64_t)A(2) <= m->ibo_bytes)
-			memcpy(m->ibo_copy + off, (char *)G2H(m->shadow) + A(1), A(2));
-		if (A(0) == GL_ARRAY_BUFFER && m->vbo_copy && off + (uint64_t)A(2) <= m->vbo_bytes)
-			memcpy(m->vbo_copy + off, (char *)G2H(m->shadow) + A(1), A(2));
-	}
+	copy_mapped(A(0), m, A(1), A(2));
 	m->flushed = 1;
 	glFlushMappedBufferRangeAPPLE(A(0), (GLintptr)A(1), (GLsizeiptr)A(2));
 }
@@ -468,8 +471,10 @@ static void t_glFlushMappedBufferRange(uint32_t *args, struct hres *r)
 	(void)r;
 	struct mapping *m = mapping_for(A(0), 0);
 	if (!m || !m->host) return;
-	if (A(1) <= m->size && A(2) <= m->size - A(1))
+	if (A(1) <= m->size && A(2) <= m->size - A(1)) {
 		memcpy((char *)m->host + A(1), (char *)G2H(m->shadow) + A(1), A(2));
+		copy_mapped(A(0), m, A(1), A(2));
+	}
 	m->flushed = 1;
 	glFlushMappedBufferRange(A(0), (GLintptr)(int32_t)A(1), (GLsizeiptr)(int32_t)A(2));
 }
@@ -480,14 +485,7 @@ static void t_glUnmapBuffer(uint32_t *args, struct hres *r)
 	if (whole)
 		memcpy(m->host, G2H(m->shadow), m->size);
 	if (m && m->write && m32_telltale_mode) {
-		if (whole) {
-			if (A(0) == GL_ELEMENT_ARRAY_BUFFER && m->ibo_copy &&
-			    (uint64_t)m->off + (uint64_t)m->size <= m->ibo_bytes)
-				memcpy(m->ibo_copy + m->off, G2H(m->shadow), m->size);
-			if (A(0) == GL_ARRAY_BUFFER && m->vbo_copy &&
-			    (uint64_t)m->off + (uint64_t)m->size <= m->vbo_bytes)
-				memcpy(m->vbo_copy + m->off, G2H(m->shadow), m->size);
-		}
+		if (whole) copy_mapped(A(0), m, 0, m->size);
 		batch_invalidate_buf(m->buf);
 	}
 	if (m) m->host = NULL;
@@ -1634,6 +1632,12 @@ static void f_glBindFramebufferEXT(uint32_t *a, struct hres *r)
 	if (a[0] == GL_FRAMEBUFFER_EXT || a[0] == GL_DRAW_FRAMEBUFFER_EXT) m32_gl_bound_fbo = a[1];
 	glBindFramebufferEXT(a[0], a[1]);
 }
+static void f_glBindFramebuffer(uint32_t *a, struct hres *r)
+{
+	(void)r;
+	if (a[0] == GL_FRAMEBUFFER_EXT || a[0] == GL_DRAW_FRAMEBUFFER_EXT) m32_gl_bound_fbo = a[1];
+	glBindFramebuffer(a[0], a[1]);
+}
 static void f_glFramebufferTexture2DEXT(uint32_t *a, struct hres *r) { (void)r; glFramebufferTexture2DEXT(a[0], a[1], a[2], a[3], (GLint)a[4]); }
 static void f_glFramebufferRenderbufferEXT(uint32_t *a, struct hres *r) { (void)r; glFramebufferRenderbufferEXT(a[0], a[1], a[2], a[3]); }
 static void f_glAlphaFunc(uint32_t *a, struct hres *r)
@@ -1700,7 +1704,7 @@ static struct hfn gl_fast[] = {
 	R("_glCallLists", f_glCallLists),
 	R("_glAttachShader", f_glAttachShader), R("_glAttachObjectARB", f_glAttachShader),
 	R("_glLinkProgram", f_glLinkProgram), R("_glLinkProgramARB", f_glLinkProgram),
-	R("_glBindFramebufferEXT", f_glBindFramebufferEXT), R("_glBindFramebuffer", f_glBindFramebufferEXT),
+	R("_glBindFramebufferEXT", f_glBindFramebufferEXT), R("_glBindFramebuffer", f_glBindFramebuffer),
 	R("_glFramebufferTexture2DEXT", f_glFramebufferTexture2DEXT),
 	R("_glFramebufferRenderbufferEXT", f_glFramebufferRenderbufferEXT),
 	R("_glAlphaFunc", f_glAlphaFunc),

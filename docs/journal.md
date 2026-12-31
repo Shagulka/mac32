@@ -202,6 +202,9 @@ inlining made that gap vanish.
   catches in normal play, so games need this.
 - `guest/rt.c` and `rtstring.c` have what old programs expect from libstdc++:
   red-black trees and GNU's copy-on-write `std::string` and `std::wstring`.
+- `substr` returns its string through a hidden pointer, and on i386 the called
+  function takes that pointer off the stack (`ret $4`). A C function does not, so
+  every call left the caller's stack 4 bytes off. `tests/string_substr.c`
 - GCC 4's iostreams (`guest/iostream.cpp`): the classes have the same bases,
   members and virtuals as in GCC 4.0/4.2's headers, so clang lays out objects,
   vtables and VTTs as GCC did. Celestia inlines the `ifstream` and
@@ -235,6 +238,9 @@ in edx:eax.
   stub it read a stale register as the selector: Half-Life's random
   "-[SDLTranslatorResponder <garbage>]: unrecognized selector". It and
   `.cxx_construct` now have real IMPs.
+- `performSelector:withObject:` with a method that takes a number: SDL 2 sets a
+  window's style so. The word is passed as the method declares it, not as an object.
+  `tests/perform_selector_number.c`
 - Valve's i386 SDL2 declares properties with no accessors and no ivars
   (`SDL_VideoData`, `SDL_WindowData`); mac32 keeps them as associated objects.
 - System class handles carry an i386 class layout, because `[super x]` in a
