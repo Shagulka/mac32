@@ -1,13 +1,11 @@
 # Build Mac32.app from the latest commit and publish it as the `nightly`
-# prerelease. Runs by hand only: Actions > Nightly > Run workflow.
-#
-# To build every night, add under `on:`
-#   schedule:
-#     - cron: "0 3 * * *"
-# A scheduled run publishes only if there are new commits since the last one.
+# prerelease, every night at 03:00 UTC if there are new commits since the last
+# one. By hand: Actions > Nightly > Run workflow.
 name: Nightly
 
 on:
+  schedule:
+    - cron: "0 3 * * *"
   workflow_dispatch:
     inputs:
       force:

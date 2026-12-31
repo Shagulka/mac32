@@ -52,6 +52,9 @@ unzip it and move it to Applications. It is not notarized, so the first time,
 right-click it and choose Open. You need an Apple Silicon Mac with Rosetta 2, or
 an Intel Mac.
 
+The `nightly` release there holds the newest changes. It is built each night and gets
+only the self-test, so use the numbered release if you want the safer one.
+
 ## Build from source
 
 You need the Xcode command line tools.
