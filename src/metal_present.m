@@ -102,12 +102,12 @@ static NSString *const kMetalShadersSource = @
 "    return float4(c, 1.0);\n"
 "}\n"
 "\n"
-"// 0. High-quality Metal FXAA 3.11 (Quality Preset 39, Rec.709 perceptual luma)\n"
-"static float fxaa_luma(float3 rgb) {\n"
-"    return dot(rgb, float3(0.299, 0.587, 0.114));\n"
+"// 0. High-speed Half-Precision Metal FXAA 3.11 (Apple Silicon FP16 ALU, Rec.709 luma)\n"
+"static inline half fxaa_luma(half3 rgb) {\n"
+"    return dot(rgb, half3(0.299h, 0.587h, 0.114h));\n"
 "}\n"
-"kernel void k_metal_aa(texture2d<float, access::sample> src [[texture(0)]],\n"
-"                       texture2d<float, access::write>  dst [[texture(1)]],\n"
+"kernel void k_metal_aa(texture2d<half, access::sample> src [[texture(0)]],\n"
+"                       texture2d<half, access::write>  dst [[texture(1)]],\n"
 "                       uint2 gid [[thread_position_in_grid]]) {\n"
 "    uint w = dst.get_width(), h = dst.get_height();\n"
 "    if (gid.x >= w || gid.y >= h) return;\n"
@@ -115,42 +115,42 @@ static NSString *const kMetalShadersSource = @
 "    float2 rcp = 1.0 / float2(w, h);\n"
 "    float2 uv = (float2(gid) + 0.5) * rcp;\n"
 "\n"
-"    float3 rgbM = src.sample(s, uv).rgb;\n"
-"    float lM = fxaa_luma(rgbM);\n"
-"    float lN = fxaa_luma(src.sample(s, uv + float2(0.0, -rcp.y)).rgb);\n"
-"    float lS = fxaa_luma(src.sample(s, uv + float2(0.0,  rcp.y)).rgb);\n"
-"    float lW = fxaa_luma(src.sample(s, uv + float2(-rcp.x, 0.0)).rgb);\n"
-"    float lE = fxaa_luma(src.sample(s, uv + float2( rcp.x, 0.0)).rgb);\n"
+"    half3 rgbM = src.sample(s, uv).rgb;\n"
+"    half lM = fxaa_luma(rgbM);\n"
+"    half lN = fxaa_luma(src.sample(s, uv + float2(0.0, -rcp.y)).rgb);\n"
+"    half lS = fxaa_luma(src.sample(s, uv + float2(0.0,  rcp.y)).rgb);\n"
+"    half lW = fxaa_luma(src.sample(s, uv + float2(-rcp.x, 0.0)).rgb);\n"
+"    half lE = fxaa_luma(src.sample(s, uv + float2( rcp.x, 0.0)).rgb);\n"
 "\n"
-"    float lMin = min(lM, min(min(lN, lS), min(lW, lE)));\n"
-"    float lMax = max(lM, max(max(lN, lS), max(lW, lE)));\n"
-"    float range = lMax - lMin;\n"
-"    if (range < max(0.0312, lMax * 0.0833)) {\n"
-"        dst.write(float4(rgbM, 1.0), gid);\n"
+"    half lMin = min(lM, min(min(lN, lS), min(lW, lE)));\n"
+"    half lMax = max(lM, max(max(lN, lS), max(lW, lE)));\n"
+"    half range = lMax - lMin;\n"
+"    if (range < max(0.0312h, lMax * 0.0833h)) {\n"
+"        dst.write(half4(rgbM, 1.0h), gid);\n"
 "        return;\n"
 "    }\n"
 "\n"
-"    float lNW = fxaa_luma(src.sample(s, uv + float2(-rcp.x, -rcp.y)).rgb);\n"
-"    float lNE = fxaa_luma(src.sample(s, uv + float2( rcp.x, -rcp.y)).rgb);\n"
-"    float lSW = fxaa_luma(src.sample(s, uv + float2(-rcp.x,  rcp.y)).rgb);\n"
-"    float lSE = fxaa_luma(src.sample(s, uv + float2( rcp.x,  rcp.y)).rgb);\n"
+"    half lNW = fxaa_luma(src.sample(s, uv + float2(-rcp.x, -rcp.y)).rgb);\n"
+"    half lNE = fxaa_luma(src.sample(s, uv + float2( rcp.x, -rcp.y)).rgb);\n"
+"    half lSW = fxaa_luma(src.sample(s, uv + float2(-rcp.x,  rcp.y)).rgb);\n"
+"    half lSE = fxaa_luma(src.sample(s, uv + float2( rcp.x,  rcp.y)).rgb);\n"
 "\n"
-"    float lNS = lN + lS;\n"
-"    float lWE = lW + lE;\n"
-"    float subpixRcp = 1.0 / range;\n"
-"    float subpixNSWE = lNS + lWE;\n"
-"    float edgeH = abs(-2.0 * lW + lNW + lSW) + abs(-2.0 * lM + lN + lS) * 2.0 + abs(-2.0 * lE + lNE + lSE);\n"
-"    float edgeV = abs(-2.0 * lN + lNW + lNE) + abs(-2.0 * lM + lW + lE) * 2.0 + abs(-2.0 * lS + lSW + lSE);\n"
+"    half lNS = lN + lS;\n"
+"    half lWE = lW + lE;\n"
+"    half subpixRcp = 1.0h / range;\n"
+"    half subpixNSWE = lNS + lWE;\n"
+"    half edgeH = abs(-2.0h * lW + lNW + lSW) + abs(-2.0h * lM + lN + lS) * 2.0h + abs(-2.0h * lE + lNE + lSE);\n"
+"    half edgeV = abs(-2.0h * lN + lNW + lNE) + abs(-2.0h * lM + lW + lE) * 2.0h + abs(-2.0h * lS + lSW + lSE);\n"
 "    bool isHorz = (edgeH >= edgeV);\n"
 "\n"
-"    float l1 = isHorz ? lN : lW;\n"
-"    float l2 = isHorz ? lS : lE;\n"
-"    float grad1 = l1 - lM;\n"
-"    float grad2 = l2 - lM;\n"
+"    half l1 = isHorz ? lN : lW;\n"
+"    half l2 = isHorz ? lS : lE;\n"
+"    half grad1 = l1 - lM;\n"
+"    half grad2 = l2 - lM;\n"
 "    bool is1Steep = abs(grad1) >= abs(grad2);\n"
-"    float gradScaled = 0.25 * max(abs(grad1), abs(grad2));\n"
+"    half gradScaled = 0.25h * max(abs(grad1), abs(grad2));\n"
 "    float stepLen = isHorz ? rcp.y : rcp.x;\n"
-"    float lAvg = 0.5 * ((is1Steep ? l1 : l2) + lM);\n"
+"    half lAvg = 0.5h * ((is1Steep ? l1 : l2) + lM);\n"
 "    if (is1Steep) stepLen = -stepLen;\n"
 "\n"
 "    float2 curUv = uv;\n"
@@ -160,12 +160,12 @@ static NSString *const kMetalShadersSource = @
 "\n"
 "    float2 uv1 = curUv - off;\n"
 "    float2 uv2 = curUv + off;\n"
-"    float lEnd1 = fxaa_luma(src.sample(s, uv1).rgb) - lAvg;\n"
-"    float lEnd2 = fxaa_luma(src.sample(s, uv2).rgb) - lAvg;\n"
+"    half lEnd1 = fxaa_luma(src.sample(s, uv1).rgb) - lAvg;\n"
+"    half lEnd2 = fxaa_luma(src.sample(s, uv2).rgb) - lAvg;\n"
 "    bool reached1 = abs(lEnd1) >= gradScaled;\n"
 "    bool reached2 = abs(lEnd2) >= gradScaled;\n"
-"    const float steps[10] = { 1.0, 1.0, 1.0, 1.0, 1.5, 2.0, 2.0, 2.0, 4.0, 8.0 };\n"
-"    for (int i = 0; i < 10 && !(reached1 && reached2); i++) {\n"
+"    const float steps[6] = { 1.0, 1.0, 1.5, 2.0, 2.0, 4.0 };\n"
+"    for (int i = 0; i < 6 && !(reached1 && reached2); i++) {\n"
 "        if (!reached1) {\n"
 "            uv1 -= off * steps[i];\n"
 "            lEnd1 = fxaa_luma(src.sample(s, uv1).rgb) - lAvg;\n"
@@ -183,22 +183,22 @@ static NSString *const kMetalShadersSource = @
 "    bool isDir1 = dist1 < dist2;\n"
 "    float distFinal = min(dist1, dist2);\n"
 "    float edgeLen = max(dist1 + dist2, 1e-5);\n"
-"    float pixelOff = -distFinal / edgeLen + 0.5;\n"
+"    half pixelOff = half(-distFinal / edgeLen + 0.5);\n"
 "    bool isLM_LT_Avg = lM < lAvg;\n"
-"    bool correctVar = ((isDir1 ? lEnd1 : lEnd2) < 0.0) != isLM_LT_Avg;\n"
-"    float finalOff = correctVar ? pixelOff : 0.0;\n"
+"    bool correctVar = ((isDir1 ? lEnd1 : lEnd2) < 0.0h) != isLM_LT_Avg;\n"
+"    half finalOff = correctVar ? pixelOff : 0.0h;\n"
 "\n"
-"    // Subpixel anti-aliasing (gentle 0.65 cap preserves Telltale comic ink detail)\n"
-"    float subpixA = (1.0 / 12.0) * (2.0 * subpixNSWE + (lNW + lNE + lSW + lSE));\n"
-"    float subpixB = clamp(abs(subpixA - lM) * subpixRcp, 0.0, 1.0);\n"
-"    float subpixC = (-2.0 * subpixB + 3.0) * subpixB * subpixB;\n"
-"    float subpixOff = subpixC * subpixC * 0.65;\n"
+"    // Subpixel anti-aliasing (gentle 0.45 cap preserves Telltale comic ink & highlight brightness)\n"
+"    half subpixA = (1.0h / 12.0h) * (2.0h * subpixNSWE + (lNW + lNE + lSW + lSE));\n"
+"    half subpixB = clamp(abs(subpixA - lM) * subpixRcp, 0.0h, 1.0h);\n"
+"    half subpixC = (-2.0h * subpixB + 3.0h) * subpixB * subpixB;\n"
+"    half subpixOff = subpixC * subpixC * 0.45h;\n"
 "    finalOff = max(finalOff, subpixOff);\n"
 "\n"
 "    float2 finalUv = uv;\n"
-"    if (isHorz) finalUv.y += finalOff * stepLen;\n"
-"    else        finalUv.x += finalOff * stepLen;\n"
-"    dst.write(float4(src.sample(s, finalUv).rgb, 1.0), gid);\n"
+"    if (isHorz) finalUv.y += float(finalOff) * stepLen;\n"
+"    else        finalUv.x += float(finalOff) * stepLen;\n"
+"    dst.write(half4(src.sample(s, finalUv).rgb, 1.0h), gid);\n"
 "}\n"
 "\n"
 "// Fallback high-quality bicubic/CAS upscale compute kernel (when MetalFX is off/unavailable)\n"
@@ -265,7 +265,7 @@ static NSString *const kMetalShadersSource = @
 "    return (zsad * 0.70 + raw * 0.30) * 0.2;\n"
 "}\n"
 "\n"
-"// 2a. Coarse optical flow at pyramid level L2 (search +/- 4 L2 px = +/- 16 L0 px)\n"
+"// 2a. Coarse optical flow at pyramid level L2 (3-stage hierarchical search +/- 15x9 L2 px = +/- 60x36 L0 px)\n"
 "kernel void k_flow_coarse(texture2d<half, access::sample> refLuma [[texture(0)]],\n"
 "                          texture2d<half, access::sample> srcLuma [[texture(1)]],\n"
 "                          texture2d<half, access::write>  flowOut [[texture(2)]],\n"
@@ -285,27 +285,41 @@ static NSString *const kMetalShadersSource = @
 "    float srcM = (s0 + sL + sR + sU + sD) * 0.2;\n"
 "\n"
 "    float zeroCost = patch5_zsad(s0, sL, sR, sU, sD, srcM, refLuma, uv, inv);\n"
-"    if (accumSad != 0u) {\n"
-"        atomic_fetch_add_explicit(sadAccum, uint(clamp(zeroCost * 1024.0, 0.0, 1024.0)), memory_order_relaxed);\n"
-"    }\n"
 "    float bestCost = zeroCost;\n"
 "    float2 bestD = float2(0.0);\n"
-"    for (int oy = -4; oy <= 4; oy += 2) {\n"
-"        for (int ox = -4; ox <= 4; ox += 2) {\n"
+"    // Stage 1: wide coarse grid (+/-12x6 L2 px = +/-21% screen width for fast flicks)\n"
+"    for (int oy = -6; oy <= 6; oy += 3) {\n"
+"        for (int ox = -12; ox <= 12; ox += 4) {\n"
 "            if (ox == 0 && oy == 0) continue;\n"
 "            float2 cand = float2(ox, oy);\n"
-"            float c = patch5_zsad(s0, sL, sR, sU, sD, srcM, refLuma, uv + cand * inv, inv) + 0.0025 * length(cand);\n"
+"            float c = patch5_zsad(s0, sL, sR, sU, sD, srcM, refLuma, uv + cand * inv, inv) + 0.0010 * length(cand);\n"
 "            if (c < bestCost) { bestCost = c; bestD = cand; }\n"
 "        }\n"
 "    }\n"
+"    // Stage 2: +/-2 step-2 refinement around best coarse candidate\n"
 "    float2 ctr = bestD;\n"
+"    for (int oy = -2; oy <= 2; oy += 2) {\n"
+"        for (int ox = -2; ox <= 2; ox += 2) {\n"
+"            if (ox == 0 && oy == 0) continue;\n"
+"            float2 cand = ctr + float2(ox, oy);\n"
+"            float c = patch5_zsad(s0, sL, sR, sU, sD, srcM, refLuma, uv + cand * inv, inv) + 0.0010 * length(cand);\n"
+"            if (c < bestCost) { bestCost = c; bestD = cand; }\n"
+"        }\n"
+"    }\n"
+"    // Stage 3: +/-1 refinement around best candidate\n"
+"    ctr = bestD;\n"
 "    for (int oy = -1; oy <= 1; oy++) {\n"
 "        for (int ox = -1; ox <= 1; ox++) {\n"
 "            if (ox == 0 && oy == 0) continue;\n"
 "            float2 cand = ctr + float2(ox, oy);\n"
-"            float c = patch5_zsad(s0, sL, sR, sU, sD, srcM, refLuma, uv + cand * inv, inv) + 0.0025 * length(cand);\n"
+"            float c = patch5_zsad(s0, sL, sR, sU, sD, srcM, refLuma, uv + cand * inv, inv) + 0.0010 * length(cand);\n"
 "            if (c < bestCost) { bestCost = c; bestD = cand; }\n"
 "        }\n"
+"    }\n"
+"    // Accumulate motion-compensated residual (bestCost, not zeroCost) so smooth camera\n"
+"    // pans and fast flicks never false-trigger the scene-cut detector.\n"
+"    if (accumSad != 0u) {\n"
+"        atomic_fetch_add_explicit(sadAccum, uint(clamp(bestCost * 1024.0, 0.0, 1024.0)), memory_order_relaxed);\n"
 "    }\n"
 "    float gain = clamp((zeroCost - bestCost) / max(zeroCost, 0.015), 0.0, 1.0);\n"
 "    float conf = smoothstep(0.05, 0.25, gain);\n"
@@ -364,7 +378,10 @@ static NSString *const kMetalShadersSource = @
 "\n"
 "    float gain = clamp((zeroCost - bestCost) / max(zeroCost, 0.012), 0.0, 1.0);\n"
 "    float conf = smoothstep(0.04, 0.22, gain);\n"
-"    bestD *= conf;\n"
+"    // Preserve coarse flow initD across flat comic-shaded regions instead of zeroing it\n"
+"    // (on static scenes initD == 0 so this is still zero; on fast camera flicks it prevents\n"
+"    // zero-motion holes inside characters/walls and false vGradPx spikes).\n"
+"    bestD = mix(initD, bestD, conf);\n"
 "    flowOut.write(half4(half2(bestD * inv), half(bestCost), half(zeroCost)), gid);\n"
 "}\n"
 "\n"
@@ -392,31 +409,34 @@ static NSString *const kMetalShadersSource = @
 "    int x = int(gid.x), y = int(gid.y), mx = int(fw) - 1, my = int(fh) - 1;\n"
 "    int xm = max(x - 1, 0), xp = min(x + 1, mx);\n"
 "    int ym = max(y - 1, 0), yp = min(y + 1, my);\n"
-"    float cLuma = float(luma.read(gid).r);\n"
-"    float4 f0 = float4(flowIn.read(uint2(xm, ym))); float l0 = float(luma.read(uint2(xm, ym)).r);\n"
-"    float4 f1 = float4(flowIn.read(uint2(x,  ym))); float l1 = float(luma.read(uint2(x,  ym)).r);\n"
-"    float4 f2 = float4(flowIn.read(uint2(xp, ym))); float l2 = float(luma.read(uint2(xp, ym)).r);\n"
-"    float4 f3 = float4(flowIn.read(uint2(xm, y ))); float l3 = float(luma.read(uint2(xm, y )).r);\n"
-"    float4 f4 = float4(flowIn.read(uint2(x,  y )));\n"
-"    float4 f5 = float4(flowIn.read(uint2(xp, y ))); float l5 = float(luma.read(uint2(xp, y )).r);\n"
-"    float4 f6 = float4(flowIn.read(uint2(xm, yp))); float l6 = float(luma.read(uint2(xm, yp)).r);\n"
-"    float4 f7 = float4(flowIn.read(uint2(x,  yp))); float l7 = float(luma.read(uint2(x,  yp)).r);\n"
-"    float4 f8 = float4(flowIn.read(uint2(xp, yp))); float l8 = float(luma.read(uint2(xp, yp)).r);\n"
-"    float2 med = median9_v2(f0.xy, f1.xy, f2.xy, f3.xy, f4.xy, f5.xy, f6.xy, f7.xy, f8.xy);\n"
-"    float w0 = exp(-abs(l0 - cLuma) * 14.0) / (0.015 + f0.z);\n"
-"    float w1 = exp(-abs(l1 - cLuma) * 14.0) / (0.015 + f1.z);\n"
-"    float w2 = exp(-abs(l2 - cLuma) * 14.0) / (0.015 + f2.z);\n"
-"    float w3 = exp(-abs(l3 - cLuma) * 14.0) / (0.015 + f3.z);\n"
-"    float w4 = 1.0 / (0.015 + f4.z);\n"
-"    float w5 = exp(-abs(l5 - cLuma) * 14.0) / (0.015 + f5.z);\n"
-"    float w6 = exp(-abs(l6 - cLuma) * 14.0) / (0.015 + f6.z);\n"
-"    float w7 = exp(-abs(l7 - cLuma) * 14.0) / (0.015 + f7.z);\n"
-"    float w8 = exp(-abs(l8 - cLuma) * 14.0) / (0.015 + f8.z);\n"
-"    float2 accV = f0.xy*w0 + f1.xy*w1 + f2.xy*w2 + f3.xy*w3 + f4.xy*w4 + f5.xy*w5 + f6.xy*w6 + f7.xy*w7 + f8.xy*w8;\n"
-"    float accW  = w0 + w1 + w2 + w3 + w4 + w5 + w6 + w7 + w8;\n"
+"    half cLuma = luma.read(gid).r;\n"
+"    half4 f0 = flowIn.read(uint2(xm, ym)); half l0 = luma.read(uint2(xm, ym)).r;\n"
+"    half4 f1 = flowIn.read(uint2(x,  ym)); half l1 = luma.read(uint2(x,  ym)).r;\n"
+"    half4 f2 = flowIn.read(uint2(xp, ym)); half l2 = luma.read(uint2(xp, ym)).r;\n"
+"    half4 f3 = flowIn.read(uint2(xm, y )); half l3 = luma.read(uint2(xm, y )).r;\n"
+"    half4 f4 = flowIn.read(uint2(x,  y ));\n"
+"    half4 f5 = flowIn.read(uint2(xp, y )); half l5 = luma.read(uint2(xp, y )).r;\n"
+"    half4 f6 = flowIn.read(uint2(xm, yp)); half l6 = luma.read(uint2(xm, yp)).r;\n"
+"    half4 f7 = flowIn.read(uint2(x,  yp)); half l7 = luma.read(uint2(x,  yp)).r;\n"
+"    half4 f8 = flowIn.read(uint2(xp, yp)); half l8 = luma.read(uint2(xp, yp)).r;\n"
+"    float2 med = median9_v2(float2(f0.xy), float2(f1.xy), float2(f2.xy), float2(f3.xy), float2(f4.xy), float2(f5.xy), float2(f6.xy), float2(f7.xy), float2(f8.xy));\n"
+"    half w0 = 1.0h / ((1.0h + abs(l0 - cLuma) * 14.0h) * (0.015h + f0.z));\n"
+"    half w1 = 1.0h / ((1.0h + abs(l1 - cLuma) * 14.0h) * (0.015h + f1.z));\n"
+"    half w2 = 1.0h / ((1.0h + abs(l2 - cLuma) * 14.0h) * (0.015h + f2.z));\n"
+"    half w3 = 1.0h / ((1.0h + abs(l3 - cLuma) * 14.0h) * (0.015h + f3.z));\n"
+"    half w4 = 1.0h / (0.015h + f4.z);\n"
+"    half w5 = 1.0h / ((1.0h + abs(l5 - cLuma) * 14.0h) * (0.015h + f5.z));\n"
+"    half w6 = 1.0h / ((1.0h + abs(l6 - cLuma) * 14.0h) * (0.015h + f6.z));\n"
+"    half w7 = 1.0h / ((1.0h + abs(l7 - cLuma) * 14.0h) * (0.015h + f7.z));\n"
+"    half w8 = 1.0h / ((1.0h + abs(l8 - cLuma) * 14.0h) * (0.015h + f8.z));\n"
+"    float2 accV = float2(f0.xy)*float(w0) + float2(f1.xy)*float(w1) + float2(f2.xy)*float(w2) + float2(f3.xy)*float(w3) + float2(f4.xy)*float(w4) + float2(f5.xy)*float(w5) + float2(f6.xy)*float(w6) + float2(f7.xy)*float(w7) + float2(f8.xy)*float(w8);\n"
+"    float accW  = float(w0 + w1 + w2 + w3 + w4 + w5 + w6 + w7 + w8);\n"
 "    float2 bil = accW > 1e-5 ? (accV / accW) : med;\n"
 "    float2 v = mix(med, bil, 0.35);\n"
-"    flowOut.write(half4(half2(v), half(f4.z), half(f4.w)), gid);\n"
+"    // Precompute spatial flow gradient from neighbors already in registers -> avoids\n"
+"    // 4 extra flowFwd.sample() calls per 3K output pixel in fs_present_fg!\n"
+"    half vGrad = half(length(float2(f5.xy) - float2(f3.xy)) + length(float2(f7.xy) - float2(f1.xy)));\n"
+"    flowOut.write(half4(half2(v), f4.z, vGrad), gid);\n"
 "}\n"
 "\n"
 "struct FGParams {\n"
@@ -426,60 +446,72 @@ static NSString *const kMetalShadersSource = @
 "    float flowW;\n"
 "};\n"
 "\n"
-"// 4. Fused Forward-Backward Occlusion-Aware Frame Synthesis + UI Composite (zero intermediate texture!)\n"
-"fragment float4 fs_present_fg(VSOut in [[stage_in]],\n"
-"                              texture2d<float> prevTex [[texture(0)]],\n"
-"                              texture2d<float> currTex [[texture(1)]],\n"
-"                              texture2d<half>  flowFwd [[texture(2)]],\n"
-"                              texture2d<half>  flowBwd [[texture(3)]],\n"
-"                              texture2d<float> uiTex   [[texture(4)]],\n"
-"                              constant PresentUniforms &u [[buffer(0)]],\n"
-"                              device const uint *sadAccum [[buffer(1)]],\n"
-"                              constant FGParams &p [[buffer(2)]]) {\n"
+"// 4. Fused Forward-Backward Occlusion-Aware Frame Synthesis + UI Composite (FP16 + static early-out)\n"
+"fragment half4 fs_present_fg(VSOut in [[stage_in]],\n"
+"                             texture2d<half> prevTex [[texture(0)]],\n"
+"                             texture2d<half> currTex [[texture(1)]],\n"
+"                             texture2d<half> flowFwd [[texture(2)]],\n"
+"                             texture2d<half> flowBwd [[texture(3)]],\n"
+"                             texture2d<half> uiTex   [[texture(4)]],\n"
+"                             constant PresentUniforms &u [[buffer(0)]],\n"
+"                             device const uint *sadAccum [[buffer(1)]],\n"
+"                             constant FGParams &p [[buffer(2)]]) {\n"
 "    constexpr sampler s(filter::linear, address::clamp_to_edge);\n"
 "    float2 uv = in.uv;\n"
-"    float3 cOrigCurr = currTex.sample(s, uv).rgb;\n"
-"    float3 outColor;\n"
+"    half3 outColor;\n"
 "    float avgSad = float(sadAccum[0]) / max(float(p.sampleCount) * 1024.0, 1.0);\n"
 "    if (avgSad > p.cutThreshold) {\n"
-"        outColor = cOrigCurr;\n"
+"        outColor = currTex.sample(s, uv).rgb;\n"
 "    } else {\n"
-"        float3 cOrigPrev = prevTex.sample(s, uv).rgb;\n"
-"        float staticErr = length(cOrigCurr - cOrigPrev);\n"
-"        float2 vF = float2(flowFwd.sample(s, uv).xy);\n"
-"        float2 vMid;\n"
-"        float fbConf = 1.0;\n"
-"        if (u.fgFast != 0u) {\n"
-"            vMid = vF;\n"
+"        half4 fSample = flowFwd.sample(s, uv);\n"
+"        float2 vF = float2(fSample.xy);\n"
+"        if (u.fgFast != 0u && (abs(vF.x) + abs(vF.y)) < 0.00035) {\n"
+"            half3 cOrigCurr = currTex.sample(s, uv).rgb;\n"
+"            half3 cOrigPrev = prevTex.sample(s, uv).rgb;\n"
+"            half staticErr = length(cOrigCurr - cOrigPrev);\n"
+"            outColor = mix(mix(cOrigPrev, cOrigCurr, 0.5h), cOrigCurr, smoothstep(0.03h, 0.12h, staticErr));\n"
 "        } else {\n"
-"            float2 vB = float2(flowBwd.sample(s, uv).xy);\n"
-"            vMid = 0.5 * (vF - vB);\n"
-"            float2 vBackAtPrev = float2(flowBwd.sample(s, uv + vF).xy);\n"
-"            float fbErrPx = length(vF + vBackAtPrev) * p.flowW;\n"
-"            fbConf = 1.0 - smoothstep(0.55, 1.8, fbErrPx);\n"
+"            float2 vMid;\n"
+"            half fbConf = 1.0h;\n"
+"            if (u.fgFast != 0u) {\n"
+"                vMid = vF;\n"
+"            } else {\n"
+"                float2 vB = float2(flowBwd.sample(s, uv).xy);\n"
+"                vMid = 0.5 * (vF - vB);\n"
+"                float2 vBackAtPrev = float2(flowBwd.sample(s, uv + vF).xy);\n"
+"                float fbErrPx = length(vF + vBackAtPrev) * p.flowW;\n"
+"                fbConf = half(1.0 - smoothstep(0.55, 1.8, fbErrPx));\n"
+"            }\n"
+"            float vGradPx = float(fSample.w) * p.flowW;\n"
+"            half3 cPrev = prevTex.sample(s, uv + vMid * p.alpha).rgb;\n"
+"            half3 cCurr = currTex.sample(s, uv - vMid * (1.0 - p.alpha)).rgb;\n"
+"            half photoErr = length(cPrev - cCurr);\n"
+"            half edgeSharp = smoothstep(0.06h, 0.18h, photoErr);\n"
+"            half3 cWarp = mix(mix(cPrev, cCurr, half(p.alpha)), cCurr, edgeSharp);\n"
+"            half gradConf  = half(1.0 - smoothstep(2.2, 6.5, vGradPx));\n"
+"            half photoConf = 1.0h - smoothstep(0.15h, 0.35h, photoErr);\n"
+"            half rel = fbConf * gradConf * photoConf;\n"
+"            // Avoid fetching unwarped cOrigCurr (~24MB/frame at 3K) on the ~95% of moving\n"
+"            // pixels where rel == 1.0; only sample fallback on disoccluded edges!\n"
+"            if (rel >= 0.99h) {\n"
+"                outColor = cWarp;\n"
+"            } else if (u.fgFast != 0u) {\n"
+"                half3 cOrigCurr = currTex.sample(s, uv).rgb;\n"
+"                outColor = mix(cOrigCurr, cWarp, rel);\n"
+"            } else {\n"
+"                half3 cOrigCurr = currTex.sample(s, uv).rgb;\n"
+"                half3 cOrigPrev = prevTex.sample(s, uv).rgb;\n"
+"                half staticErr = length(cOrigCurr - cOrigPrev);\n"
+"                half3 fallback = mix(mix(cOrigPrev, cOrigCurr, 0.5h), cOrigCurr, smoothstep(0.03h, 0.12h, staticErr));\n"
+"                outColor = mix(fallback, cWarp, rel);\n"
+"            }\n"
 "        }\n"
-"        float2 fPx = float2(1.0 / max(p.flowW, 1.0), 1.0 / max(p.flowW * 0.625, 1.0));\n"
-"        float2 vL = float2(flowFwd.sample(s, uv - float2(fPx.x, 0.0)).xy);\n"
-"        float2 vR = float2(flowFwd.sample(s, uv + float2(fPx.x, 0.0)).xy);\n"
-"        float2 vU = float2(flowFwd.sample(s, uv - float2(0.0, fPx.y)).xy);\n"
-"        float2 vD = float2(flowFwd.sample(s, uv + float2(0.0, fPx.y)).xy);\n"
-"        float vGradPx = (length(vR - vL) + length(vD - vU)) * p.flowW;\n"
-"        float3 cPrev = prevTex.sample(s, uv + vMid * p.alpha).rgb;\n"
-"        float3 cCurr = currTex.sample(s, uv - vMid * (1.0 - p.alpha)).rgb;\n"
-"        float photoErr = length(cPrev - cCurr);\n"
-"        float edgeSharp = smoothstep(0.025, 0.085, photoErr);\n"
-"        float3 cWarp = mix(mix(cPrev, cCurr, p.alpha), cCurr, edgeSharp);\n"
-"        float gradConf  = 1.0 - smoothstep(1.0, 3.2, vGradPx);\n"
-"        float photoConf = 1.0 - smoothstep(0.08, 0.22, photoErr);\n"
-"        float rel = fbConf * gradConf * photoConf;\n"
-"        float3 fallback = mix(mix(cOrigPrev, cOrigCurr, 0.5), cOrigCurr, smoothstep(0.03, 0.12, staticErr));\n"
-"        outColor = mix(fallback, cWarp, rel);\n"
 "    }\n"
 "    if (u.hasUI != 0u) {\n"
-"        float4 ui = uiTex.sample(s, uv);\n"
-"        outColor = clamp(ui.rgb + outColor * (1.0 - ui.a), 0.0, 1.0);\n"
+"        half4 ui = uiTex.sample(s, uv);\n"
+"        outColor = clamp(ui.rgb + outColor * (1.0h - ui.a), 0.0h, 1.0h);\n"
 "    }\n"
-"    return float4(outColor, 1.0);\n"
+"    return half4(outColor, 1.0h);\n"
 "}\n"
 "\n"
 "// 5. Crisp On-Screen Metal Performance HUD (5x7 Retina font + live 128-frame frametime graph)\n"
@@ -730,6 +762,8 @@ static CGLContextObj g_last_gl_cgl = NULL;
 
 // Fullscreen state
 static int g_fs_active = 0;
+static int g_sdl_fs_active = 0;
+static NSWindow *g_sdl_fs_win = nil;
 static int g_fs_req_w = 0, g_fs_req_h = 0;
 static NSOpenGLContext *g_fs_ctx = nil;
 static NSWindow *g_fs_window = nil;
@@ -966,6 +1000,9 @@ static uint32_t g_stats_base_frames = 0;
 static uint32_t g_stats_out_frames = 0;
 static NSString *g_orig_title = nil;
 static void (*g_frame_cb)(void) = NULL;
+static int g_prof_enabled = 0;
+static uint64_t g_prof_last_end_ns = 0;
+static double g_prof_last_nd_ms = 0.0;
 
 static uint64_t now_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
 
@@ -1007,6 +1044,8 @@ static void init_config_once(void)
 	const char *e_fps = getenv("MAC32_FPS_LIMIT");
 	const char *e_hud = getenv("MAC32_HUD");
 	const char *e_sc  = getenv("MAC32_METAL_SCALE");
+	const char *e_pr  = getenv("MAC32_PROF");
+	if (e_pr) g_prof_enabled = atoi(e_pr) != 0;
 
 	if (e_up) { int v = atoi(e_up); g_upscale_enabled = (v >= 0 && v <= 3) ? v : (v ? 1 : 0); }
 	if (e_fg) { int v = atoi(e_fg); g_fg_enabled = (v >= 0 && v <= 2) ? v : (v ? 1 : 0); }
@@ -1319,12 +1358,12 @@ static void ensure_work_textures(int inW, int inH, int outW, int outH)
 	td.usage = outUsage;
 	for (int i = 0; i < HIST_N; i++) g_hist_tex[i] = [g_dev newTextureWithDescriptor:td];
 
-	// 3-level Gaussian pyramid for bidirectional optical flow: L0 (~256px), L1 (~128px), L2 (~64px)
-	int fw = 256;
+	// 3-level Gaussian pyramid for bidirectional optical flow: L0 (~224px), L1 (~112px), L2 (~56px)
+	int fw = 224;
 	int fh = (int)llround((double)fw * (double)outH / (double)(outW > 0 ? outW : 1));
 	fh = (fh + 3) & ~3;
-	if (fh < 128) fh = 128;
-	if (fh > 180) fh = 180;
+	if (fh < 112) fh = 112;
+	if (fh > 160) fh = 160;
 	for (int lv = 0; lv < 3; lv++) {
 		int lw = fw >> lv; if (lw < 32) lw = 32;
 		int lh = fh >> lv; if (lh < 20) lh = 20;
@@ -1394,6 +1433,14 @@ static void attach_overlay_to_view(NSView *parent, double scale, int *outDrawabl
 		[CATransaction flush];
 	}
 
+	// Match CAMetalLayer colorspace to the display's native ColorSpace so toggling
+	// MetalFX / Metal AA never darkens or shifts colors vs legacy macOS OpenGL.
+	NSScreen *scr = (parent.window && parent.window.screen) ? parent.window.screen : [NSScreen mainScreen];
+	CGColorSpaceRef wantCS = (scr && scr.colorSpace) ? scr.colorSpace.CGColorSpace : NULL;
+	if (wantCS && g_metal_layer.colorspace != wantCS) {
+		g_metal_layer.colorspace = wantCS;
+	}
+
 	// Match contentsScale to the window's backingScaleFactor so CoreAnimation never
 	// shrinks the layer into a quarter of the view, while sizing drawableSize to
 	// physical Retina pixels so MetalFX stays crisp even when Mac32.app Info.plist
@@ -1415,8 +1462,10 @@ static void attach_overlay_to_view(NSView *parent, double scale, int *outDrawabl
 	static double s_lay_scale = 0.0;
 	static int s_lay_dw = 0, s_lay_dh = 0;
 	if (s_lay_obj != g_metal_layer || s_lay_sync != wantSync ||
-	    fabs(s_lay_scale - layerScale) > 0.01 || s_lay_dw != dw || s_lay_dh != dh) {
+	    fabs(s_lay_scale - layerScale) > 0.01 || s_lay_dw != dw || s_lay_dh != dh ||
+	    !CGRectEqualToRect(g_metal_layer.frame, NSRectToCGRect(g_overlay_view.bounds))) {
 		pthread_mutex_lock(&g_layer_lk);
+		g_metal_layer.frame = NSRectToCGRect(g_overlay_view.bounds);
 		if (g_metal_layer.displaySyncEnabled != wantSync) {
 			g_metal_layer.displaySyncEnabled = wantSync;
 		}
@@ -1455,7 +1504,7 @@ static void detach_overlay(void)
 
 static int encode_present_tex(id<MTLCommandBuffer> cb, id<MTLTexture> tex, id<MTLTexture> uiTex,
 			      float sharpen, float ndcX, float ndcY, float ndcW, float ndcH,
-			      double afterMinDurSec,
+			      double afterMinDurSec, double *outNdMs,
 			      id<MTLTexture> fgPrevTex, id<MTLTexture> fgFlowFwd, id<MTLTexture> fgFlowBwd,
 			      id<MTLBuffer> fgSadBuf, const struct fg_params *fgParams, uint32_t fgFast)
 {
@@ -1466,7 +1515,11 @@ static int encode_present_tex(id<MTLCommandBuffer> cb, id<MTLTexture> tex, id<MT
 	pthread_mutex_unlock(&g_layer_lk);
 	if (!layer) return 0;
 
+	uint64_t tNd0 = now_ns();
 	id<CAMetalDrawable> dr = [layer nextDrawable];
+	double ndMs = (double)(now_ns() - tNd0) * 1e-6;
+	if (outNdMs) *outNdMs = ndMs;
+	if (g_prof_enabled && ndMs > g_prof_last_nd_ms) g_prof_last_nd_ms = ndMs;
 	[layer release];
 	if (!dr) return 0;
 
@@ -1598,7 +1651,7 @@ static void compute_aspect_ndc(int srcW, int srcH, int dstW, int dstH, double no
 {
 	double availScreenH = screenH;
 	double availDstH = (double)dstH;
-	if (g_fs_active && g_full_mac_screen == 2 && notchTopPt > 0.5 && screenH > notchTopPt + 100.0) {
+	if ((g_fs_active || g_sdl_fs_active) && g_full_mac_screen == 2 && notchTopPt > 0.5 && screenH > notchTopPt + 100.0) {
 		availScreenH = screenH - notchTopPt;
 		availDstH = (double)dstH * (availScreenH / screenH);
 	}
@@ -1942,6 +1995,20 @@ void m32_fs_set_requested_size(int w, int h)
 	}
 }
 
+static int g_sdl_mode_w = 0, g_sdl_mode_h = 0;
+static int g_cmd_f_toggle_enabled = 0;
+static volatile int g_want_fs_toggle = 0;
+
+void m32_enable_cmd_f_toggle(int on) { g_cmd_f_toggle_enabled = on ? 1 : 0; }
+int m32_consume_fs_toggle(void) { return __sync_lock_test_and_set(&g_want_fs_toggle, 0); }
+
+void m32_fs_set_sdl_mode_size(int w, int h)
+{
+	g_sdl_mode_w = (w > 0 && h > 0) ? w : 0;
+	g_sdl_mode_h = (w > 0 && h > 0) ? h : 0;
+	LOG("fullscreen: SDL display mode size %dx%d\n", g_sdl_mode_w, g_sdl_mode_h);
+}
+
 int m32_fs_is_active(void) { return g_fs_active; }
 int m32_fs_is_ctx(void *ns_opengl_context) { return g_fs_active && g_fs_ctx == (NSOpenGLContext *)ns_opengl_context; }
 
@@ -1958,6 +2025,10 @@ static void install_app_observers_once(void)
 			g_fs_window.level = NSNormalWindowLevel;
 			[NSApp setPresentationOptions:NSApplicationPresentationDefault];
 		}
+		if (g_sdl_fs_active && g_sdl_fs_win && g_app_was_active) {
+			g_sdl_fs_win.level = NSNormalWindowLevel;
+			[NSApp setPresentationOptions:NSApplicationPresentationDefault];
+		}
 	}];
 	[nc addObserverForName:NSApplicationDidBecomeActiveNotification object:NSApp queue:nil usingBlock:^(NSNotification *n) {
 		(void)n;
@@ -1967,6 +2038,20 @@ static void install_app_observers_once(void)
 			[NSApp setPresentationOptions:NSApplicationPresentationHideDock | NSApplicationPresentationHideMenuBar];
 			[g_fs_window orderFrontRegardless];
 			[g_fs_window makeKeyAndOrderFront:nil];
+			[CATransaction flush];
+		}
+		if (g_sdl_fs_active && g_sdl_fs_win && g_sdl_fs_win.styleMask == NSWindowStyleMaskBorderless) {
+			NSScreen *scr = g_sdl_fs_win.screen ?: [NSScreen mainScreen];
+			NSView *cv = g_sdl_fs_win.contentView;
+			if (scr) {
+				[g_sdl_fs_win setFrame:scr.frame display:YES];
+				if (cv) [cv setBoundsSize:scr.frame.size];
+			}
+			g_sdl_fs_win.level = NSMainMenuWindowLevel + 1;
+			[NSApp setPresentationOptions:NSApplicationPresentationHideDock | NSApplicationPresentationHideMenuBar];
+			[g_sdl_fs_win orderFrontRegardless];
+			[g_sdl_fs_win makeKeyAndOrderFront:nil];
+			g_has_prev = 0;
 			[CATransaction flush];
 		}
 	}];
@@ -2118,9 +2203,51 @@ int m32_win_fit(void *ns_window, double w, double h)
 		NSView *cv = win.contentView;
 		if (!scr || !cv || w < 1 || h < 1) return;
 		NSRect vis = scr.visibleFrame, room = [win contentRectForFrameRect:vis];
+		if (win.styleMask == NSWindowStyleMaskBorderless &&
+		    w >= scr.frame.size.width - 2.0 && h >= scr.frame.size.height - 2.0) {
+			install_app_observers_once();
+			NSRect sf = scr.frame;
+			win.hasShadow = NO;
+			win.backgroundColor = [NSColor blackColor];
+			win.opaque = YES;
+			win.level = NSMainMenuWindowLevel + 1;
+			win.collectionBehavior = NSWindowCollectionBehaviorFullScreenAuxiliary |
+						 NSWindowCollectionBehaviorMoveToActiveSpace;
+			[win setFrame:sf display:YES];
+			set_bounds(cv, sf.size);
+			g_sdl_fs_active = 1;
+			g_sdl_fs_win = win;
+			g_has_prev = 0;
+			[NSApp setPresentationOptions:NSApplicationPresentationHideDock | NSApplicationPresentationHideMenuBar];
+			[win orderFrontRegardless];
+			[win makeKeyAndOrderFront:nil];
+			fitted = 1;
+			return;
+		}
+		if (g_sdl_fs_win == win && win.styleMask != NSWindowStyleMaskBorderless) {
+			g_sdl_fs_active = 0;
+			g_sdl_fs_win = nil;
+			g_sdl_mode_w = 0;
+			g_sdl_mode_h = 0;
+			g_has_prev = 0;
+		}
 		double k = MIN(room.size.width / w, room.size.height / h);
-		if (k >= 1.0) {		// it fits; undo an earlier fit
+		if (k >= 1.0) {		// it fits; undo an earlier fit and ensure it is on screen
+			[win setContentSize:NSMakeSize(w, h)];
 			set_bounds(cv, cv.frame.size);
+			if (win.styleMask != NSWindowStyleMaskBorderless) {
+				win.hasShadow = YES;
+				win.level = NSNormalWindowLevel;
+				[NSApp setPresentationOptions:NSApplicationPresentationDefault];
+			}
+			NSRect f = win.frame;
+			if (f.origin.y < vis.origin.y - 20.0 || NSMaxY(f) > NSMaxY(vis) + 20.0 ||
+			    f.origin.x < vis.origin.x - 20.0 || NSMaxX(f) > NSMaxX(vis) + 20.0) {
+				f.origin.x = vis.origin.x + floor((vis.size.width - f.size.width) / 2);
+				f.origin.y = vis.origin.y + floor((vis.size.height - f.size.height) / 2);
+				[win setFrameOrigin:f.origin];
+			}
+			fitted = 1;
 			return;
 		}
 		[win setContentSize:NSMakeSize(floor(w * k), floor(h * k))];
@@ -2211,6 +2338,38 @@ int m32_metal_handle_event(void *ns_event)
 	// Never steal F6-F9 (Quick Save / Quick Load in Portal, HL2, etc.) outside Telltale games
 	int allowFKeys = m32_telltale_mode;
 
+	// Cmd+F (physical ANSI keyCode 3, works on both Latin and Russian layouts)
+	// toggles fullscreen/windowed on SDL2 Telltale games (The Wolf Among Us, etc.)
+	int cmdOnly = (mods & (NSEventModifierFlagCommand | NSEventModifierFlagControl |
+			       NSEventModifierFlagOption | NSEventModifierFlagShift)) == NSEventModifierFlagCommand;
+	if (g_cmd_f_toggle_enabled && cmdOnly && kc == 3) {
+		g_want_fs_toggle = 1;
+		fprintf(stderr, "[mac32] hotkey: Cmd+F toggle fullscreen\n");
+		return 1;
+	}
+	// Cmd+Q (physical ANSI keyCode 12, works on both Latin and Russian layouts):
+	// SDL2 Telltale games (The Wolf Among Us) override applicationShouldTerminate:
+	// to return NSTerminateCancel and ignore SDL_QUIT, so Cmd+Q did nothing.
+	if (m32_telltale_mode && cmdOnly && kc == 12) {
+		static int s_quitting = 0;
+		if (!s_quitting) {
+			s_quitting = 1;
+			fprintf(stderr, "[mac32] hotkey: Cmd+Q quit\n");
+			if (g_fs_active) m32_fs_exit();
+			if (g_sdl_fs_active) {
+				g_sdl_fs_active = 0;
+				[NSApp setPresentationOptions:NSApplicationPresentationDefault];
+			}
+			[NSApp terminate:nil];
+			// Fallback if the game's AppDelegate returned NSTerminateCancel / NSTerminateLater
+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(200 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+				fflush(NULL);
+				exit(0);
+			});
+		}
+		return 1;
+	}
+
 	// F6 (97, Telltale only) or Ctrl+Opt+U (32): cycle MetalFX Spatial Upscaler
 	if ((allowFKeys && noMods && kc == 97) || (ctrlOpt && kc == 32)) {
 		static const int order[4] = { 0, 2, 1, 3 };
@@ -2218,7 +2377,7 @@ int m32_metal_handle_event(void *ns_event)
 		for (int i = 0; i < 4; i++) if (order[i] == g_upscale_enabled) { next = order[(i + 1) & 3]; break; }
 		g_upscale_enabled = next;
 		if (g_upscale_enabled) g_metal_enabled = 1;
-		else if (!gl_metal_enabled && !g_fg_enabled && !g_aa_enabled && !g_fs_active && !getenv("MAC32_METAL")) g_metal_enabled = 0;
+		else if (!m32_telltale_mode && !gl_metal_enabled && !g_fg_enabled && !g_aa_enabled && !g_fs_active && !g_sdl_fs_active && !getenv("MAC32_METAL")) g_metal_enabled = 0;
 		if (!g_metal_enabled) detach_overlay();
 		g_up_in_w = 0;
 		static const char *unames[4] = { "OFF", "1.5X BALANCED", "1.25X PERF", "2X NATIVE" };
@@ -2229,7 +2388,7 @@ int m32_metal_handle_event(void *ns_event)
 	if ((allowFKeys && noMods && kc == 98) || (ctrlOpt && kc == 5)) {
 		g_fg_enabled = (g_fg_enabled + 1) % 3;
 		if (g_fg_enabled) g_metal_enabled = 1;
-		else if (!gl_metal_enabled && !g_upscale_enabled && !g_aa_enabled && !g_fs_active && !getenv("MAC32_METAL")) g_metal_enabled = 0;
+		else if (!m32_telltale_mode && !gl_metal_enabled && !g_upscale_enabled && !g_aa_enabled && !g_fs_active && !g_sdl_fs_active && !getenv("MAC32_METAL")) g_metal_enabled = 0;
 		if (!g_metal_enabled) detach_overlay();
 		g_has_prev = 0;
 		static const char *fnames[3] = { "OFF", "2X FAST", "2X QUALITY" };
@@ -2265,6 +2424,7 @@ extern GLenum    m32_gl_blend_srgb;
 extern GLenum    m32_gl_blend_drgb;
 extern GLboolean m32_gl_cmask[4];
 extern int       m32_gl_batch_pending;
+extern int       m32_gl_ui_draws;
 extern void      m32_gl_flush_batch(void);
 extern void      m32_gl_ring_flush(void);
 
@@ -2276,6 +2436,7 @@ static void blit_backbuffer_to_slot(struct gl_slot *s, int srcW, int srcH, int d
 	// Zero glGet* calls here so kCGLCEMPEngine never stalls draining the GL worker thread!
 	glPushAttrib(GL_COLOR_BUFFER_BIT | GL_ENABLE_BIT | GL_SCISSOR_BIT);
 	glDisable(GL_SCISSOR_TEST);
+	glDisable(0x8DB9); // GL_FRAMEBUFFER_SRGB: keep blit 100% bit-exact without accidental gamma shift
 	glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
 	glBindFramebufferEXT(GL_READ_FRAMEBUFFER_EXT, 0);
 	glReadBuffer(GL_BACK);
@@ -2290,11 +2451,14 @@ static void effective_3d_size(int glW, int glH, int *outW, int *outH)
 {
 	int w = glW, h = glH;
 	if (g_ui_split_enabled && g_render_scale < 100) {
-		if (g_3d_w > 0 && g_3d_h > 0 && g_3d_w <= glW && g_3d_h <= glH) {
+		double glAsp = (double)glW / (double)(glH > 0 ? glH : 1);
+		double g3dAsp = (g_3d_h > 0) ? ((double)g_3d_w / (double)g_3d_h) : 0.0;
+		if (g_3d_w > 0 && g_3d_h > 0 && g_3d_w <= glW && g_3d_h <= glH &&
+		    fabs(g3dAsp - glAsp) < glAsp * 0.02) {
 			w = g_3d_w; h = g_3d_h;
 		} else {
-			w = ((glW * g_render_scale) / 100) & ~7;
-			h = ((glH * g_render_scale) / 100) & ~7;
+			w = ((glW * g_render_scale) / 100) & ~3;
+			h = ((int)llround((double)w * (double)glH / (double)(glW > 0 ? glW : 1))) & ~1;
 			if (w < 320) w = 320; if (w > glW) w = glW;
 			if (h < 200) h = 200; if (h > glH) h = glH;
 		}
@@ -2304,10 +2468,15 @@ static void effective_3d_size(int glW, int glH, int *outW, int *outH)
 
 static void effective_ui_size(int glW, int glH, int *outW, int *outH)
 {
-	// In MetalFX Balanced (1) / Perf (2) on Retina (>1800px wide), capture UI at 1x logical
-	// resolution (~1512x980) -> 4x faster glBlitFramebufferEXT & 4x less GPU bandwidth!
+	// On Retina (>1800px wide), capture UI overlay at 1x logical resolution (~1512x982)
+	// -> 4x faster glBlitFramebufferEXT & 4x less GPU bandwidth (set MAC32_UI_FULLRES=1 to disable).
 	int w = glW, h = glH;
-	if ((g_upscale_enabled == 1 || g_upscale_enabled == 2) && glW > 1800 && glH > 1000) {
+	static int s_full_ui = -1;
+	if (s_full_ui < 0) {
+		const char *e = getenv("MAC32_UI_FULLRES");
+		s_full_ui = (e && atoi(e) != 0) ? 1 : 0;
+	}
+	if (!s_full_ui && glW > 1800 && glH > 1000) {
 		w = (glW / 2) & ~3;
 		h = (glH / 2) & ~3;
 		if (w < 640) w = glW;
@@ -2320,6 +2489,7 @@ void m32_metal_capture_3d_world(void)
 {
 	init_config_once();
 	if (!g_metal_enabled || !g_ui_split_enabled) return;
+	m32_gl_ui_draws = 0;
 	if (gl_metal_enabled) {
 		gl_metal_split();
 		g_in_ui_pass = 1;
@@ -2447,17 +2617,19 @@ static void run_metal_frame(CGLContextObj cgl, NSView *targetView, int glW, int 
 	if (drawW <= 0 || drawH <= 0 || !g_metal_layer) { g_world_captured = 0; g_in_ui_pass = 0; return; }
 
 	// Compute target upscaled size (aspect-fitted, no-notch full, or full Mac screen)
-	NSRect sf = g_fs_active && g_fs_window ? g_fs_window.frame : NSMakeRect(0, 0, drawW, drawH);
-	NSScreen *fsScr = (g_fs_active && g_fs_window) ? (g_fs_window.screen ?: [NSScreen mainScreen]) : nil;
-	double rawNotchPt = g_fs_active ? screen_notch_inset_top(fsScr) : 0.0;
-	double notchTopPt = (g_fs_active && g_full_mac_screen == 2) ? rawNotchPt : 0.0;
+	int anyFs = g_fs_active || (g_sdl_fs_active && targetView.window == g_sdl_fs_win);
+	NSWindow *fsWin = g_fs_active ? g_fs_window : (anyFs ? g_sdl_fs_win : nil);
+	NSRect sf = (anyFs && fsWin) ? fsWin.frame : NSMakeRect(0, 0, drawW, drawH);
+	NSScreen *fsScr = (anyFs && fsWin) ? (fsWin.screen ?: [NSScreen mainScreen]) : nil;
+	double rawNotchPt = anyFs ? screen_notch_inset_top(fsScr) : 0.0;
+	double notchTopPt = (anyFs && g_full_mac_screen == 2) ? rawNotchPt : 0.0;
 	int availDrawH = drawH;
 	if (notchTopPt > 0.5 && sf.size.height > notchTopPt + 100.0) {
 		availDrawH = (int)llround((double)drawH * ((sf.size.height - notchTopPt) / sf.size.height));
 		if (availDrawH < 1) availDrawH = 1;
 	}
 	// Keep on-screen HUD neatly below the notch in fullscreen
-	double layerScale = (sf.size.height > 1.0 && g_fs_active) ? ((double)drawH / sf.size.height) : scale;
+	double layerScale = (sf.size.height > 1.0 && anyFs) ? ((double)drawH / sf.size.height) : scale;
 	pthread_mutex_lock(&g_hud_lk);
 	g_hud_notch_px = rawNotchPt * layerScale;
 	g_hud_scale = layerScale;
@@ -2491,30 +2663,39 @@ static void run_metal_frame(CGLContextObj cgl, NSView *targetView, int glW, int 
 
 	ensure_work_textures(w3d, h3d, upW, upH);
 
+	uint64_t tP_start = g_prof_enabled ? now_ns() : 0;
+	uint64_t tP_blit0 = 0, tP_blit1 = 0, tP_sem0 = 0, tP_sem1 = 0;
+
 	// 1. Direct render targets already have the presenter's orientation.
 	int slot = 0;
 	id<MTLTexture> uiTex = nil;
+	if (g_prof_enabled) tP_blit0 = now_ns();
 	if (gl_metal_enabled) uiTex = directUI;
 	else if (g_world_captured && g_ring_w == w3d && g_ring_h == h3d && g_ui_ring_w == uiW && g_ui_ring_h == uiH) {
 		slot = g_world_slot;
-		int uiSlot = g_ui_ring_idx;
-		g_ui_ring_idx = (g_ui_ring_idx + 1) % RING_N;
-		blit_backbuffer_to_slot(&g_ui_ring[uiSlot], glW, glH, uiW, uiH);
+		if (m32_gl_ui_draws > 0) {
+			int uiSlot = g_ui_ring_idx;
+			g_ui_ring_idx = (g_ui_ring_idx + 1) % RING_N;
+			blit_backbuffer_to_slot(&g_ui_ring[uiSlot], glW, glH, uiW, uiH);
+			uiTex = g_ui_ring[uiSlot].mtlTex;
+		}
 		glFlush();
-		uiTex = g_ui_ring[uiSlot].mtlTex;
 	} else {
 		slot = g_ring_idx;
 		g_ring_idx = (g_ring_idx + 1) % RING_N;
 		blit_backbuffer_to_slot(&g_ring[slot], glW, glH, w3d, h3d);
 		glFlush();
 	}
+	m32_gl_ui_draws = 0;
+	if (g_prof_enabled) tP_blit1 = now_ns();
 	g_world_captured = 0;
 	g_in_ui_pass = 0;
 	m32_gl_invalidate_state_cache();
 
-	// Aspect NDC rect for presentation
+	// Aspect NDC rect for presentation: ALWAYS use actual framebuffer aspect (glW, glH)
+	// so changing 3D Render Scale never shifts or squishes the UI or viewport!
 	float ndcX, ndcY, ndcW, ndcH;
-	compute_aspect_ndc(upW, upH, drawW, drawH, notchTopPt, &ndcX, &ndcY, &ndcW, &ndcH,
+	compute_aspect_ndc(glW, glH, drawW, drawH, notchTopPt, &ndcX, &ndcY, &ndcW, &ndcH,
 			   sf.origin.x, sf.origin.y, sf.size.width, sf.size.height);
 
 	// 3-slot history ring (allows async cb2 presentation to overlap with next frame's CPU/GL!)
@@ -2565,9 +2746,10 @@ static void run_metal_frame(CGLContextObj cgl, NSView *targetView, int glW, int 
 			didCompute = 1;
 		}
 
-		// 2. Upscale (MetalFX Spatial Scaler or direct pass-through when FG=0 & no upscale)
+		// 2. Upscale (MetalFX Spatial Scaler when actually upscaling; skip 1:1 no-op MetalFX!)
 		id<MTLTexture> presentTex = currTex;
-		if (g_upscale_enabled && g_using_mfx && g_mfx_scaler) {
+		int needScale = (g_upscale_enabled && g_using_mfx && g_mfx_scaler && (upW > w3d || upH > h3d));
+		if (needScale) {
 			g_mfx_scaler.colorTexture = upInTex;
 			g_mfx_scaler.outputTexture = currTex;
 			g_mfx_scaler.inputContentWidth = (NSUInteger)w3d;
@@ -2576,6 +2758,8 @@ static void run_metal_frame(CGLContextObj cgl, NSView *targetView, int glW, int 
 			didCompute = 1;
 		} else if (directNoScale) {
 			presentTex = upInTex;
+		} else if (upInTex == currTex) {
+			presentTex = currTex;
 		} else {
 			id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
 			[ce setComputePipelineState:g_pso_copy];
@@ -2637,7 +2821,7 @@ static void run_metal_frame(CGLContextObj cgl, NSView *targetView, int glW, int 
 				}
 
 				fp.sampleCount  = (uint32_t)(g_pyr_w[2] * g_pyr_h[2]);
-				fp.cutThreshold = 0.14f;
+				fp.cutThreshold = 0.17f;
 				fp.alpha        = 0.5f;
 				fp.flowW        = (float)g_pyr_w[0];
 
@@ -2652,9 +2836,9 @@ static void run_metal_frame(CGLContextObj cgl, NSView *targetView, int glW, int 
 					if (sc && sc.maximumFramesPerSecond >= 30) maxHz = sc.maximumFramesPerSecond;
 				}
 				pace_sec = half_sec - 0.0020;
-				// On 120Hz ProMotion (8.33ms ticks), keep afterMinimumDuration <= 40% of a tick
-				// (~3.3ms) so cb2 reliably hits tick T+1 with ~5ms margin and never slips to T+2!
-				double max_pace = (1.0 / (double)maxHz) * 0.40;
+				// On 120Hz ProMotion (8.33ms ticks), keep afterMinimumDuration <= 28% of a tick
+				// (~2.3ms) so cb2 reliably hits tick T+1 with ~6ms margin and never slips to T+2!
+				double max_pace = (1.0 / (double)maxHz) * 0.28;
 				if (maxHz >= 100 && pace_sec > max_pace && g_fps_limit >= 55) pace_sec = max_pace;
 				if (maxHz <= 65) pace_sec = 0.0;
 				if (pace_sec < 0.0) pace_sec = 0.0;
@@ -2684,28 +2868,38 @@ static void run_metal_frame(CGLContextObj cgl, NSView *targetView, int glW, int 
 
 		// Hand off drawable presentation (cb1 + optional cb2) to serial g_present_q on g_present_queue.
 		if (g_fg_cb2_sem && g_present_q) {
+			tP_sem0 = now_ns();
 			dispatch_semaphore_wait(g_fg_cb2_sem, DISPATCH_TIME_FOREVER);
+			tP_sem1 = now_ns();
+			double semWaitMs = (double)(tP_sem1 - tP_sem0) * 1e-6;
+			// Backpressure guard: if swapchain was backed up (>12ms sem wait), skip the synthetic
+			// midpoint frame for this single frame to drain the 3-drawable queue and avoid stutter cascades!
+			int skipFgThisFrame = (doFg && semWaitMs > 12.0) ? 1 : 0;
 			uint64_t myGen = __atomic_load_n(&g_present_gen, __ATOMIC_SEQ_CST);
-			id<MTLTexture> tPrev = doFg ? [prevTex retain] : nil;
+			id<MTLTexture> tPrev = (doFg && !skipFgThisFrame) ? [prevTex retain] : nil;
 			id<MTLTexture> tCurr = [presentTex retain];
-			id<MTLTexture> tFwd  = doFg ? [flowFwdOut retain] : nil;
-			id<MTLTexture> tBwd  = (doFg && !fgFast && flowBwdOut) ? [flowBwdOut retain] : nil;
-			id<MTLBuffer>  bSad  = doFg ? [sadBuf retain] : nil;
+			id<MTLTexture> tFwd  = (doFg && !skipFgThisFrame) ? [flowFwdOut retain] : nil;
+			id<MTLTexture> tBwd  = (doFg && !skipFgThisFrame && !fgFast && flowBwdOut) ? [flowBwdOut retain] : nil;
+			id<MTLBuffer>  bSad  = (doFg && !skipFgThisFrame) ? [sadBuf retain] : nil;
 			id<MTLTexture> tUi   = uiTex ? [uiTex retain] : nil;
 			int hudOn = g_hud_enabled;
 			dispatch_async(g_present_q, ^{
 				@autoreleasepool {
 					if (__atomic_load_n(&g_present_gen, __ATOMIC_SEQ_CST) == myGen) {
 						if (tPrev) {
+							double nd1 = 0.0;
 							id<MTLCommandBuffer> cb1 = [g_present_queue commandBuffer];
 							if (waitSeq) [cb1 encodeWaitForEvent:g_compute_ev value:waitSeq];
-							int ok1 = encode_present_tex(cb1, tCurr, tUi, sharpen, ndcX, ndcY, ndcW, ndcH, 0.0,
+							int ok1 = encode_present_tex(cb1, tCurr, tUi, sharpen, ndcX, ndcY, ndcW, ndcH, 0.0, &nd1,
 										     tPrev, tFwd, tBwd, bSad, &fp, fgFast);
 							[cb1 commit];
 							if (ok1) __atomic_add_fetch(&g_stats_out_frames, 1, __ATOMIC_RELAXED);
 
+							// If cb1 already waited >4ms for a drawable, 2 drawables are already in flight:
+							// skip pacing delay on cb2 so it hits the next 120Hz tick instead of slipping!
+							double effPace = (nd1 > 4.0) ? 0.0 : pace_sec;
 							id<MTLCommandBuffer> cb2 = [g_present_queue commandBuffer];
-							int ok2 = encode_present_tex(cb2, tCurr, tUi, sharpen, ndcX, ndcY, ndcW, ndcH, pace_sec,
+							int ok2 = encode_present_tex(cb2, tCurr, tUi, sharpen, ndcX, ndcY, ndcW, ndcH, effPace, NULL,
 										     nil, nil, nil, nil, NULL, 0u);
 							if (hudOn && ok1 && ok2) {
 								[cb2 addCompletedHandler:^(id<MTLCommandBuffer> b) {
@@ -2719,7 +2913,7 @@ static void run_metal_frame(CGLContextObj cgl, NSView *targetView, int glW, int 
 						} else {
 							id<MTLCommandBuffer> cb1 = [g_present_queue commandBuffer];
 							if (waitSeq) [cb1 encodeWaitForEvent:g_compute_ev value:waitSeq];
-							int ok1 = encode_present_tex(cb1, tCurr, tUi, sharpen, ndcX, ndcY, ndcW, ndcH, 0.0,
+							int ok1 = encode_present_tex(cb1, tCurr, tUi, sharpen, ndcX, ndcY, ndcW, ndcH, 0.0, NULL,
 										     nil, nil, nil, nil, NULL, 0u);
 							if (hudOn && ok1) {
 								[cb1 addCompletedHandler:^(id<MTLCommandBuffer> b) {
@@ -2740,11 +2934,45 @@ static void run_metal_frame(CGLContextObj cgl, NSView *targetView, int glW, int 
 					dispatch_semaphore_signal(g_fg_cb2_sem);
 				}
 			});
+			// When FG is active and display VSync paced us via semWait, keep fps_limit_wait
+			// phase-aligned to VSync so the software limiter never beats against ProMotion!
+			if (doFg && semWaitMs > 2.0 && g_fps_limit > 0) {
+				uint64_t period = (uint64_t)(1000000000.0 / (double)g_fps_limit);
+				if (tP_sem1 + period / 4 > g_next_deadline_ns)
+					g_next_deadline_ns = tP_sem1 + period;
+			}
 		}
 	}
 
 	g_stats_base_frames++;
-	record_frame_telemetry(now_ns());
+	uint64_t tP_end = now_ns();
+	record_frame_telemetry(tP_end);
+	if (g_prof_enabled) {
+		static uint32_t s_pf = 0;
+		static double s_sum_game = 0, s_sum_blit = 0, s_sum_sem = 0, s_sum_tot = 0, s_max_tot = 0;
+		double game_ms = g_prof_last_end_ns ? (double)(tP_start - g_prof_last_end_ns) * 1e-6 : 0.0;
+		double blit_ms = (double)(tP_blit1 - tP_blit0) * 1e-6;
+		double sem_ms  = (double)(tP_sem1 - tP_sem0) * 1e-6;
+		double tot_ms  = g_prof_last_end_ns ? (double)(tP_end - g_prof_last_end_ns) * 1e-6 : 0.0;
+		if (tot_ms > 24.0 && s_pf > 30) {
+			fprintf(stderr, "[mac32-prof] STUTTER f=%u tot=%.1fms (game=%.1f blit=%.1f sem=%.1f ndMax=%.1f gpuComp=%.1f gpuPres=%.1f)\n",
+				s_pf, tot_ms, game_ms, blit_ms, sem_ms, g_prof_last_nd_ms, g_hud_gpu_comp_ms, g_hud_gpu_pres_ms);
+		}
+		if (tot_ms > 0.5 && tot_ms < 500.0) {
+			s_sum_game += game_ms; s_sum_blit += blit_ms; s_sum_sem += sem_ms; s_sum_tot += tot_ms;
+			if (tot_ms > s_max_tot) s_max_tot = tot_ms;
+			s_pf++;
+			if ((s_pf % 120) == 0) {
+				fprintf(stderr, "[mac32-prof] AVG(120f) tot=%.1fms max=%.1fms | game=%.1f blit=%.1f sem=%.1f ndMax=%.1f | cpu=%.1f gpuComp=%.1f gpuPres=%.1f | %dx%d->%dx%d ui=%dx%d\n",
+					s_sum_tot / 120.0, s_max_tot, s_sum_game / 120.0, s_sum_blit / 120.0, s_sum_sem / 120.0,
+					g_prof_last_nd_ms, g_hud_cpu_ms, g_hud_gpu_comp_ms, g_hud_gpu_pres_ms,
+					w3d, h3d, upW, upH, uiW, uiH);
+				s_sum_game = s_sum_blit = s_sum_sem = s_sum_tot = s_max_tot = 0;
+				g_prof_last_nd_ms = 0;
+			}
+		}
+		g_prof_last_end_ns = tP_end;
+	}
 	{
 		extern void m32_gl_end_frame(void);
 		m32_gl_end_frame();
@@ -2763,6 +2991,7 @@ void m32_metal_present_nsgl(void *ns_opengl_context)
 		return;
 	}
 	install_hotkey_monitor_once();
+	if (m32_telltale_mode) install_app_observers_once();
 	CGLContextObj cgl = (CGLContextObj)[ctx CGLContextObj];
 
 	// Disable GL vsync when our precision FPS limiter or Metal FG manages pacing,
@@ -2810,21 +3039,63 @@ void m32_metal_present_nsgl(void *ns_opengl_context)
 				glView.wantsBestResolutionOpenGLSurface = NO;
 				[ctx update];
 			}
+			if (!g_fs_active) {
+				NSWindow *w = glView.window;
+				NSScreen *scr = (w && w.screen) ? w.screen : [NSScreen mainScreen];
+				if (w && w.styleMask != NSWindowStyleMaskBorderless) {
+					if (g_sdl_fs_active || g_sdl_fs_win == w) {
+						g_sdl_fs_active = 0;
+						g_sdl_fs_win = nil;
+						g_sdl_mode_w = 0;
+						g_sdl_mode_h = 0;
+						g_has_prev = 0;
+					}
+				} else if (w && scr && g_sdl_fs_active && w == g_sdl_fs_win && [NSApp isActive] && w.isVisible) {
+					// Recover cleanly if Alt+Tab / SDL focus loss drifted the borderless window frame
+					NSRect sf = scr.frame;
+					if (fabs(w.frame.origin.x - sf.origin.x) > 1.0 || fabs(w.frame.origin.y - sf.origin.y) > 1.0 ||
+					    fabs(w.frame.size.width - sf.size.width) > 1.0 || fabs(w.frame.size.height - sf.size.height) > 1.0) {
+						[w setFrame:sf display:YES];
+						if (w.contentView) set_bounds(w.contentView, sf.size);
+						w.level = NSMainMenuWindowLevel + 1;
+						[NSApp setPresentationOptions:NSApplicationPresentationHideDock | NSApplicationPresentationHideMenuBar];
+						g_has_prev = 0;
+					}
+				}
+			}
 			int glW = (int)llround(glView.bounds.size.width);
 			int glH = (int)llround(glView.bounds.size.height);
+			if (!g_fs_active && g_sdl_fs_active && g_sdl_mode_w > 0 && g_sdl_mode_h > 0) {
+				glW = g_sdl_mode_w;
+				glH = g_sdl_mode_h;
+			}
+			if (!g_fs_active && m32_telltale_mode) {
+				extern void m32_gl_default_fb_vp(int *w, int *h);
+				int vw = 0, vh = 0;
+				m32_gl_default_fb_vp(&vw, &vh);
+				if (vw >= 320 && vh >= 200 && vw <= 8192 && vh <= 8192) {
+					glW = vw;
+					glH = vh;
+				}
+			}
 			if (!g_fs_active) {
 				// OpenGL's surface has the size of the view on screen. In a window
-				// fitted to the screen it needs the size the game draws at.
+				// fitted to the screen or SDL2 borderless fullscreen at a different
+				// game resolution, match kCGLCPSurfaceBackingSize to the actual draw size.
 				static CGLContextObj s_fit_cgl = NULL;
 				static int s_fit_w = 0, s_fit_h = 0;
+				static int s_fit_pw = 0, s_fit_ph = 0;
 				NSSize pts = [glView convertSize:glView.bounds.size toView:nil];
-				int fit = fabs(fabs(pts.width) - glW) > 1.0;
+				int pw = (int)llround(fabs(pts.width));
+				int ph = (int)llround(fabs(pts.height));
+				int fit = (abs(pw - glW) > 1) || (abs(ph - glH) > 1);
 				int fw = fit ? glW : 0, fh = fit ? glH : 0;
-				if (s_fit_cgl != cgl || s_fit_w != fw || s_fit_h != fh) {
+				if (s_fit_cgl != cgl || s_fit_w != fw || s_fit_h != fh || s_fit_pw != pw || s_fit_ph != ph) {
 					if (fit) apply_fs_backing_size(ctx, glW, glH);
 					else if (s_fit_cgl == cgl) CGLDisable(cgl, kCGLCESurfaceBackingSize);
-					if (fit || s_fit_cgl == cgl) [ctx update];
+					[ctx update];
 					s_fit_cgl = cgl; s_fit_w = fw; s_fit_h = fh;
+					s_fit_pw = pw; s_fit_ph = ph;
 				}
 			}
 			if (g_fs_active) {
@@ -2862,6 +3133,7 @@ void m32_metal_present_nsgl(void *ns_opengl_context)
 	}
 	if (g_frame_cb) g_frame_cb();
 	fps_limit_wait();
+	if (g_prof_enabled) g_prof_last_end_ns = now_ns();
 }
 
 int m32_metal_present_cgl(void *cgl_context)
@@ -2891,7 +3163,7 @@ void m32_metal_set_upscale(int mode)
 	if (g_upscale_enabled == v) return;
 	g_upscale_enabled = v;
 	if (g_upscale_enabled) g_metal_enabled = 1;
-	else if (!gl_metal_enabled && !g_fg_enabled && !g_aa_enabled && !g_fs_active) { g_metal_enabled = 0; detach_overlay(); }
+	else if (!m32_telltale_mode && !gl_metal_enabled && !g_fg_enabled && !g_aa_enabled && !g_fs_active && !g_sdl_fs_active) { g_metal_enabled = 0; detach_overlay(); }
 	g_up_in_w = 0;
 	static const char *unames[4] = { "OFF", "1.5X BALANCED", "1.25X PERF", "2X NATIVE" };
 	fprintf(stderr, "[mac32] menu: MetalFX Spatial Upscaler = %s\n", unames[g_upscale_enabled]);
@@ -2905,7 +3177,7 @@ void m32_metal_set_fg(int mode)
 	if (g_fg_enabled == v) return;
 	g_fg_enabled = v;
 	if (g_fg_enabled) g_metal_enabled = 1;
-	else if (!gl_metal_enabled && !g_upscale_enabled && !g_aa_enabled && !g_fs_active) { g_metal_enabled = 0; detach_overlay(); }
+	else if (!m32_telltale_mode && !gl_metal_enabled && !g_upscale_enabled && !g_aa_enabled && !g_fs_active && !g_sdl_fs_active) { g_metal_enabled = 0; detach_overlay(); }
 	g_has_prev = 0;
 	static const char *fnames[3] = { "OFF", "2X FAST", "2X QUALITY" };
 	fprintf(stderr, "[mac32] menu: Metal Frame Generation = %s\n", fnames[g_fg_enabled]);
@@ -2919,7 +3191,7 @@ void m32_metal_set_aa(int on)
 	if (g_aa_enabled == v) return;
 	g_aa_enabled = v;
 	if (g_aa_enabled) g_metal_enabled = 1;
-	else if (!gl_metal_enabled && !g_upscale_enabled && !g_fg_enabled && !g_fs_active) { g_metal_enabled = 0; detach_overlay(); }
+	else if (!m32_telltale_mode && !gl_metal_enabled && !g_upscale_enabled && !g_fg_enabled && !g_fs_active && !g_sdl_fs_active) { g_metal_enabled = 0; detach_overlay(); }
 	fprintf(stderr, "[mac32] menu: Metal AA = %s\n", g_aa_enabled ? "ON" : "OFF");
 }
 

@@ -113,9 +113,11 @@ static uint32_t w_GetCurrentEventButtonState(void)
 	}
 	return state;
 }
+static int g_mouse_associated = 1;
 static int w_CGAssociateMouseAndMouseCursorPosition(int associated)
 {
 	extern void mac32_cursor_mouse_associated(int);
+	g_mouse_associated = (associated != 0);
 	mac32_cursor_mouse_associated(associated);
 	return CGAssociateMouseAndMouseCursorPosition(associated);
 }
@@ -125,10 +127,13 @@ static int w_CGWarpMouseCursorPosition(float x, float y)
 	if (m32_fs_is_active()) {
 		m32_fs_unmap_cg_point(&dx, &dy, 0);
 		CGError e = CGWarpMouseCursorPosition(CGPointMake(dx, dy));
-		CGAssociateMouseAndMouseCursorPosition(true);
+		CGAssociateMouseAndMouseCursorPosition(g_mouse_associated != 0);
 		return e;
 	}
-	return CGWarpMouseCursorPosition(CGPointMake(dx, dy));
+	CGError e = CGWarpMouseCursorPosition(CGPointMake(dx, dy));
+	if (m32_telltale_mode)
+		CGAssociateMouseAndMouseCursorPosition(g_mouse_associated != 0);
+	return e;
 }
 static int32_t w_CFArrayGetCount(CFArrayRef a) { return (int32_t)CFArrayGetCount(a); }
 static const void *w_CFArrayGetValueAtIndex(CFArrayRef a, int32_t i) { return CFArrayGetValueAtIndex(a, i); }

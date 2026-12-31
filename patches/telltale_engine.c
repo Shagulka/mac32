@@ -37,10 +37,12 @@ static g32 fn_lua_pcall;
 static g32 fn_lua_pcallk;
 static int g_lua_ready = 0;
 static g32 fn_clear_letterboxes;
+static g32 fn_ae_end_frame;
 static g32 fn_get_backbuf_res;
 static g32 fn_get_viewport;
 static g32 fn_ae_release_all;
 static g32 fn_ae_prepare_sizes;
+static g32 fn_toggle_windowed;
 static g32 sym_fxaa_flag;
 static g32 sym_force_aspect;
 static uint8_t g_game_aa_pref = 1;
@@ -59,12 +61,13 @@ static void scale_3d_dims(uint32_t *w, uint32_t *h)
 		if (w && h && *w > 0 && *h > 0) m32_metal_set_3d_size((int)*w, (int)*h);
 		return;
 	}
-	uint32_t sw = ((*w * (uint32_t)pct) / 100u) & ~7u;
-	uint32_t sh = ((*h * (uint32_t)pct) / 100u) & ~7u;
+	uint32_t origW = *w, origH = *h;
+	uint32_t sw = ((origW * (uint32_t)pct) / 100u) & ~3u;
 	if (sw < 320) sw = 320;
+	if (sw > origW) sw = origW;
+	uint32_t sh = (uint32_t)((((uint64_t)sw * (uint64_t)origH) + (origW / 2u)) / origW) & ~1u;
 	if (sh < 200) sh = 200;
-	if (sw > *w) sw = *w;
-	if (sh > *h) sh = *h;
+	if (sh > origH) sh = origH;
 	*w = sw;
 	*h = sh;
 	m32_metal_set_3d_size((int)sw, (int)sh);
@@ -128,6 +131,16 @@ static void l_post_3d_world(uint32_t *args, struct hres *r)
 	m32_metal_capture_3d_world();
 }
 static struct hfn h_post_3d_world = R("TWD_Post3DWorld", l_post_3d_world);
+
+// Telltale Tool 2013+ (The Wolf Among Us, TWD S2, etc.): called right after
+// T3AfterEffectManager::EndFrame() inside GameRender::RenderFrame() before GameWindow::RenderOverlay.
+static void l_post_3d_world_ae(uint32_t *args, struct hres *r)
+{
+	(void)args; (void)r;
+	if (fn_ae_end_frame) gcall(fn_ae_end_frame, 0);
+	m32_metal_capture_3d_world();
+}
+static struct hfn h_post_3d_world_ae = R("TTG_Post3DWorldAE", l_post_3d_world_ae);
 
 // Intercept RenderDevice::SetFXAntialiased(bool) so Metal AA cleanly replaces
 // the game's legacy GL FXAA without double-blurring.
@@ -854,6 +867,465 @@ static const char *kInstallMenuLua =
 "end\n"
 "Mac32_Log('pane_Graphics hooks installed')\n";
 
+// Embedded Lua patch for Telltale Tool 2013+ UIZ menus (The Wolf Among Us, TWD S2, etc.).
+// Hooks UIZ_ListMenu('ui_menu_graphics') + UIZ_PushMenu + ApplySettingsChanges and injects
+// the exact same 8 MetalFX/RenderScale/AA/FG/3D-Only/FullMacScreen/FPS/HUD toggle rows.
+static const char *kInstallUizMenuLua =
+"if type(UIZ_ListMenu) ~= 'function' or type(UIZ_PushMenu) ~= 'function' or type(uiz_Setting_Toggle) ~= 'function' then return end\n"
+"if _G._mac32_gfx_hooked and _G._mac32_our_uiz_lm == UIZ_ListMenu then return end\n"
+"_G._mac32_gfx_hooked = true\n"
+"\n"
+"local FPS_VALS = { 0, 30, 40, 60, 90, 120 }\n"
+"local RS_VALS  = { 100, 75, 67, 50, 35 }\n"
+"local function idx_in(tbl, v)\n"
+"  for i, x in ipairs(tbl) do if x == v then return i end end\n"
+"  return 1\n"
+"end\n"
+"\n"
+"local CUSTOM_ORDER = { 'MetalFX', 'RenderScale', 'MetalAA', 'FrameGen', 'Metal3DOnly', 'FullMacScreen', 'FpsLimit', 'PerfHud' }\n"
+"local CUSTOM_DEFS = {\n"
+"  MetalFX = {\n"
+"    label = 'METALFX UPSCALER',\n"
+"    opts  = { 'OFF', '1.25X PERF', '1.5X BALANCED', '2X NATIVE' },\n"
+"    get = function()\n"
+"      local m = Mac32_GetUpscale()\n"
+"      if m == 2 then return 2 elseif m == 1 then return 3 elseif m == 3 then return 4 else return 1 end\n"
+"    end,\n"
+"    set = function(v)\n"
+"      if v == 2 then Mac32_SetUpscale(2) elseif v == 3 then Mac32_SetUpscale(1) elseif v == 4 then Mac32_SetUpscale(3) else Mac32_SetUpscale(0) end\n"
+"    end,\n"
+"  },\n"
+"  RenderScale = {\n"
+"    label = '3D RENDER SCALE',\n"
+"    opts  = { '100% NATIVE', '75% QUALITY', '67% BALANCED', '50% PERF', '35% ULTRA PERF' },\n"
+"    get = function() return idx_in(RS_VALS, Mac32_GetRenderScale()) end,\n"
+"    set = function(v) Mac32_SetRenderScale(RS_VALS[v] or 100) end,\n"
+"  },\n"
+"  MetalAA = {\n"
+"    label = 'METAL ANTI-ALIASING',\n"
+"    opts  = { 'OFF', 'ON' },\n"
+"    get = function() return Mac32_GetMetalAA() and 2 or 1 end,\n"
+"    set = function(v) Mac32_SetMetalAA(v == 2) end,\n"
+"  },\n"
+"  FrameGen = {\n"
+"    label = 'FRAME GENERATION',\n"
+"    opts  = { 'OFF', '2X FAST', '2X QUALITY' },\n"
+"    get = function() return (Mac32_GetFrameGen() or 0) + 1 end,\n"
+"    set = function(v) Mac32_SetFrameGen((v or 1) - 1) end,\n"
+"  },\n"
+"  Metal3DOnly = {\n"
+"    label = 'METAL 3D ONLY',\n"
+"    opts  = { 'OFF', 'ON' },\n"
+"    get = function() return Mac32_GetUiSplit() and 2 or 1 end,\n"
+"    set = function(v) Mac32_SetUiSplit(v == 2) end,\n"
+"  },\n"
+"  FullMacScreen = {\n"
+"    label = 'FULL MAC SCREEN',\n"
+"    opts  = { 'OFF', 'NO NOTCH', 'FULL' },\n"
+"    get = function()\n"
+"      local m = Mac32_GetFullScreen()\n"
+"      if m == 2 then return 2 elseif m == 1 then return 3 else return 1 end\n"
+"    end,\n"
+"    set = function(v)\n"
+"      if v == 2 then Mac32_SetFullScreen(2) elseif v == 3 then Mac32_SetFullScreen(1) else Mac32_SetFullScreen(0) end\n"
+"    end,\n"
+"  },\n"
+"  FpsLimit = {\n"
+"    label = 'FPS LIMIT',\n"
+"    opts  = { 'UNLIMITED', '30 FPS', '40 FPS', '60 FPS', '90 FPS', '120 FPS' },\n"
+"    get = function() return idx_in(FPS_VALS, Mac32_GetFpsLimit()) end,\n"
+"    set = function(v) Mac32_SetFpsLimit(FPS_VALS[v] or 0) end,\n"
+"  },\n"
+"  PerfHud = {\n"
+"    label = 'PERF HUD',\n"
+"    opts  = { 'OFF', 'ON' },\n"
+"    get = function() return Mac32_GetHud() and 2 or 1 end,\n"
+"    set = function(v) Mac32_SetHud(v == 2) end,\n"
+"  },\n"
+"}\n"
+"\n"
+"local state = { old = {}, cur = {}, applied = false }\n"
+"\n"
+"local function commit_custom()\n"
+"  state.applied = true\n"
+"  for _, g in ipairs(CUSTOM_ORDER) do\n"
+"    if state.cur[g] ~= nil then\n"
+"      CUSTOM_DEFS[g].set(state.cur[g])\n"
+"      state.old[g] = state.cur[g]\n"
+"    end\n"
+"  end\n"
+"  Mac32_SaveConfig()\n"
+"end\n"
+"\n"
+"local function revert_custom()\n"
+"  if state.applied then return end\n"
+"  for _, g in ipairs(CUSTOM_ORDER) do\n"
+"    if state.old[g] ~= nil and state.old[g] ~= state.cur[g] then\n"
+"      CUSTOM_DEFS[g].set(state.old[g])\n"
+"      state.cur[g] = state.old[g]\n"
+"    end\n"
+"  end\n"
+"end\n"
+"\n"
+"local function scale_text(a, factor)\n"
+"  if not a then return end\n"
+"  local ok, cur = pcall(AgentGetProperty, a, 'Text Scale')\n"
+"  if ok and type(cur) == 'number' and cur > 0 then\n"
+"    pcall(AgentSetProperty, a, 'Text Scale', cur * factor)\n"
+"  end\n"
+"end\n"
+"\n"
+"local function scale_mesh(a, factor)\n"
+"  if not a then return end\n"
+"  local ok, cur = pcall(AgentGetProperty, a, 'Render Global Scale')\n"
+"  if ok and type(cur) == 'number' and cur > 0 then\n"
+"    pcall(AgentSetProperty, a, 'Render Global Scale', cur * factor)\n"
+"  else\n"
+"    pcall(AgentSetProperty, a, 'Render Global Scale', factor)\n"
+"  end\n"
+"end\n"
+"\n"
+"local function compact_toggle_row(w)\n"
+"  if not w or w._mac32_scaled then return end\n"
+"  w._mac32_scaled = true\n"
+"  scale_text(w, 0.46)\n"
+"  if AgentGetChildren then\n"
+"    local ok, ch = pcall(AgentGetChildren, w)\n"
+"    if ok and type(ch) == 'table' then\n"
+"      for _, c in ipairs(ch) do\n"
+"        local nm = ''\n"
+"        local okn, n = pcall(AgentGetName, c)\n"
+"        if okn and type(n) == 'string' then nm = n end\n"
+"        if nm:find('_text_', 1, true) then\n"
+"          scale_text(c, 0.56)\n"
+"        else\n"
+"          scale_mesh(c, 0.48)\n"
+"        end\n"
+"      end\n"
+"    end\n"
+"  end\n"
+"end\n"
+"\n"
+"local function find_apply_btn(m)\n"
+"  if not m or type(m.registeredWidgets) ~= 'table' then return nil, nil end\n"
+"  for i, w in ipairs(m.registeredWidgets) do\n"
+"    local ok, nm = pcall(AgentGetName, w)\n"
+"    if ok and nm == 'ui_button_applyChanges' then return w, i end\n"
+"  end\n"
+"  return nil, nil\n"
+"end\n"
+"\n"
+"local function layout_uiz_graphics(m)\n"
+"  if not m or type(m.registeredWidgets) ~= 'table' then return end\n"
+"  local toggles = {}\n"
+"  for _, w in ipairs(m.registeredWidgets) do\n"
+"    if type(w) == 'table' and w.src == 'ui_setting_toggle' then\n"
+"      table.insert(toggles, w)\n"
+"    end\n"
+"  end\n"
+"  if #toggles <= 5 then return end\n"
+"  local yTop = 3.04\n"
+"  local yBot = -2.20\n"
+"  local dy = (yBot - yTop) / (#toggles - 1)\n"
+"  for i, w in ipairs(toggles) do\n"
+"    compact_toggle_row(w)\n"
+"    local y = yTop + (i - 1) * dy\n"
+"    local okp, p = pcall(AgentGetPos, w)\n"
+"    local x = (okp and p and p.x) or 0\n"
+"    local z = (okp and p and p.z) or 0\n"
+"    if Vector then pcall(AgentSetPos, w, Vector(x, y, z))\n"
+"    else pcall(AgentSetPos, w, { x = x, y = y, z = z }) end\n"
+"  end\n"
+"  local applyBtn = find_apply_btn(m)\n"
+"  if applyBtn then\n"
+"    if Vector then pcall(AgentSetPos, applyBtn, Vector(0, -2.92, 0))\n"
+"    else pcall(AgentSetPos, applyBtn, { x = 0, y = -2.92, z = 0 }) end\n"
+"  end\n"
+"end\n"
+"\n"
+"local function sync_toggle_text(w, txt)\n"
+"  if not w or not AgentGetChildren then return end\n"
+"  local okc, ch = pcall(AgentGetChildren, w)\n"
+"  if okc and type(ch) == 'table' then\n"
+"    for _, c in ipairs(ch) do\n"
+"      local okn, cn = pcall(AgentGetName, c)\n"
+"      if okn and type(cn) == 'string' and cn:find('_text_', 1, true) then\n"
+"        if TextSet then pcall(TextSet, c, txt or '') end\n"
+"      end\n"
+"    end\n"
+"  end\n"
+"end\n"
+"\n"
+"local function set_widget_val(w, idx)\n"
+"  if not w or not idx then return end\n"
+"  if type(w.setValue) == 'function' then\n"
+"    local ok = pcall(w.setValue, w, idx)\n"
+"    if not ok then pcall(w.setValue, idx) end\n"
+"  end\n"
+"end\n"
+"\n"
+"local function sync_all_custom_widgets(m)\n"
+"  if not m or type(m.registeredWidgets) ~= 'table' then return end\n"
+"  state.applied = false\n"
+"  local prevSync = state._syncing\n"
+"  state._syncing = true\n"
+"  for _, g in ipairs(CUSTOM_ORDER) do\n"
+"    local v = CUSTOM_DEFS[g].get()\n"
+"    state.old[g] = v\n"
+"    state.cur[g] = v\n"
+"  end\n"
+"  for _, w in ipairs(m.registeredWidgets) do\n"
+"    if type(w) == 'table' and w._mac32_id then\n"
+"      local g = w._mac32_id\n"
+"      set_widget_val(w, state.cur[g])\n"
+"      sync_toggle_text(w, CUSTOM_DEFS[g].opts[state.cur[g]])\n"
+"    end\n"
+"  end\n"
+"  state._syncing = prevSync\n"
+"  layout_uiz_graphics(m)\n"
+"end\n"
+"\n"
+"local function inject_uiz_graphics(m)\n"
+"  local ok, err = pcall(function()\n"
+"    if not m or type(m.registeredWidgets) ~= 'table' then return end\n"
+"    for _, w in ipairs(m.registeredWidgets) do\n"
+"      if type(w) == 'table' and w._mac32_id then\n"
+"        sync_all_custom_widgets(m)\n"
+"        return\n"
+"      end\n"
+"    end\n"
+"    state.applied = false\n"
+"    for _, g in ipairs(CUSTOM_ORDER) do\n"
+"      local v = CUSTOM_DEFS[g].get()\n"
+"      state.old[g] = v\n"
+"      state.cur[g] = v\n"
+"    end\n"
+"    local applyBtn = find_apply_btn(m)\n"
+"    if applyBtn and type(applyBtn.Execute) == 'function' and not applyBtn._mac32_exec_wrapped then\n"
+"      applyBtn._mac32_exec_wrapped = true\n"
+"      local orig_exec = applyBtn.Execute\n"
+"      applyBtn.Execute = function(self, ...)\n"
+"        commit_custom()\n"
+"        return orig_exec(self, ...)\n"
+"      end\n"
+"    end\n"
+"    local created = {}\n"
+"    state._syncing = true\n"
+"    for _, g in ipairs(CUSTOM_ORDER) do\n"
+"      local def = CUSTOM_DEFS[g]\n"
+"      local w = uiz_Setting_Toggle('ui_mac32_' .. g, def.label, def.opts, true)\n"
+"      if type(w) == 'table' then\n"
+"        w._mac32_id = g\n"
+"        if TextSet then pcall(TextSet, w, def.label) end\n"
+"        pcall(AgentSetProperty, w, 'Text String', def.label)\n"
+"        local orig_sv = w.setValue\n"
+"        if type(orig_sv) == 'function' then\n"
+"          w.setValue = function(a, b, ...)\n"
+"            local isMethod = (a == w)\n"
+"            local val = isMethod and b or a\n"
+"            if not w._mac32_user_op and not state._syncing then\n"
+"              val = state.cur[g] or def.get()\n"
+"            end\n"
+"            if isMethod then return orig_sv(a, val, ...) else return orig_sv(val, b, ...) end\n"
+"          end\n"
+"        end\n"
+"        local orig_inc = w.increment\n"
+"        if type(orig_inc) == 'function' then\n"
+"          w.increment = function(self, delta, ...)\n"
+"            w._mac32_user_op = true\n"
+"            local r1, r2 = orig_inc(self, delta, ...)\n"
+"            w._mac32_user_op = false\n"
+"            return r1, r2\n"
+"          end\n"
+"        end\n"
+"        local orig_rel = w.OnRelease\n"
+"        if type(orig_rel) == 'function' then\n"
+"          w.OnRelease = function(self, ...)\n"
+"            w._mac32_user_op = true\n"
+"            local r1, r2 = orig_rel(self, ...)\n"
+"            w._mac32_user_op = false\n"
+"            return r1, r2\n"
+"          end\n"
+"        end\n"
+"        set_widget_val(w, state.cur[g])\n"
+"        sync_toggle_text(w, def.opts[state.cur[g]])\n"
+"        local orig_set = w.onSet\n"
+"        w.onSet = function(a, b)\n"
+"          if orig_set then pcall(orig_set, a, b) end\n"
+"          local idx = (type(a) == 'number') and a or (type(b) == 'number' and b or nil)\n"
+"          if not w._mac32_user_op then\n"
+"            sync_toggle_text(w, def.opts[state.cur[g] or def.get()])\n"
+"            return\n"
+"          end\n"
+"          if idx then\n"
+"            state.cur[g] = idx\n"
+"            def.set(idx)\n"
+"            sync_toggle_text(w, def.opts[idx])\n"
+"            if applyBtn and type(applyBtn.enable) == 'function' then pcall(applyBtn.enable, applyBtn) end\n"
+"          end\n"
+"        end\n"
+"        if type(w.activate) == 'function' then\n"
+"          local orig_wa = w.activate\n"
+"          w.activate = function(self, ...)\n"
+"            local prev = state._syncing\n"
+"            state._syncing = true\n"
+"            local r1, r2 = orig_wa(self, ...)\n"
+"            local cur = state.cur[g] or def.get()\n"
+"            set_widget_val(self, cur)\n"
+"            sync_toggle_text(self, def.opts[cur])\n"
+"            state._syncing = prev\n"
+"            return r1, r2\n"
+"          end\n"
+"        end\n"
+"        -- Register with menu if uiz_Setting_Toggle did not already add it\n"
+"        local inList = false\n"
+"        for _, ew in ipairs(m.registeredWidgets) do if ew == w then inList = true; break end end\n"
+"        if not inList and UIZ_Widget then pcall(UIZ_Widget, w, m) end\n"
+"        table.insert(created, w)\n"
+"      end\n"
+"    end\n"
+"    state._syncing = false\n"
+"    -- Order custom toggle widgets right before ui_button_applyChanges so Up/Down navigation is seamless\n"
+"    if #created > 0 then\n"
+"      local setC = {}\n"
+"      for _, w in ipairs(created) do setC[w] = true end\n"
+"      local cleaned = {}\n"
+"      local insAt = nil\n"
+"      for _, ew in ipairs(m.registeredWidgets) do\n"
+"        if not setC[ew] then\n"
+"          local okn, nm = pcall(AgentGetName, ew)\n"
+"          if okn and nm == 'ui_button_applyChanges' and not insAt then insAt = #cleaned + 1 end\n"
+"          table.insert(cleaned, ew)\n"
+"        end\n"
+"      end\n"
+"      if not insAt then insAt = #cleaned + 1 end\n"
+"      for i = #created, 1, -1 do table.insert(cleaned, insAt, created[i]) end\n"
+"      m.registeredWidgets = cleaned\n"
+"    end\n"
+"    layout_uiz_graphics(m)\n"
+"    Mac32_Log('injected ' .. #created .. ' Metal/FPS rows into UIZ ui_menu_graphics')\n"
+"  end)\n"
+"  if not ok then Mac32_Log('UIZ inject error: ' .. tostring(err)) end\n"
+"end\n"
+"\n"
+"local function hook_gfx_menu(m)\n"
+"  if type(m) ~= 'table' or m._mac32_wrapped then return end\n"
+"  m._mac32_wrapped = true\n"
+"  if type(m.populate) == 'function' then\n"
+"    local orig_pop = m.populate\n"
+"    m.populate = function(...)\n"
+"      local r1, r2 = orig_pop(...)\n"
+"      inject_uiz_graphics(m)\n"
+"      return r1, r2\n"
+"    end\n"
+"  end\n"
+"  if type(m.layout) == 'function' then\n"
+"    local orig_lay = m.layout\n"
+"    m.layout = function(...)\n"
+"      local r1, r2 = orig_lay(...)\n"
+"      layout_uiz_graphics(m)\n"
+"      return r1, r2\n"
+"    end\n"
+"  end\n"
+"  if type(m.activate) == 'function' then\n"
+"    local orig_act = m.activate\n"
+"    m.activate = function(...)\n"
+"      local prev = state._syncing\n"
+"      state._syncing = true\n"
+"      local r1, r2 = orig_act(...)\n"
+"      sync_all_custom_widgets(m)\n"
+"      state._syncing = prev\n"
+"      return r1, r2\n"
+"    end\n"
+"  end\n"
+"  if type(m.deactivate) == 'function' then\n"
+"    local orig_deact = m.deactivate\n"
+"    m.deactivate = function(...)\n"
+"      revert_custom()\n"
+"      return orig_deact(...)\n"
+"    end\n"
+"  end\n"
+"end\n"
+"\n"
+"local orig_LM = UIZ_ListMenu\n"
+"UIZ_ListMenu = function(nm, ...)\n"
+"  local m = orig_LM(nm, ...)\n"
+"  if nm == 'ui_menu_graphics' then _G._mac32_gfx_menu = m end\n"
+"  return m\n"
+"end\n"
+"_G._mac32_our_uiz_lm = UIZ_ListMenu\n"
+"\n"
+"local function is_gfx_menu(m)\n"
+"  if not m then return false end\n"
+"  if m == _G._mac32_gfx_menu then return true end\n"
+"  if type(m) == 'string' and m == 'ui_menu_graphics' then return true end\n"
+"  if type(m) == 'table' then\n"
+"    local okn, nm = pcall(AgentGetName, m)\n"
+"    if okn and nm == 'ui_menu_graphics' then _G._mac32_gfx_menu = m; return true end\n"
+"  end\n"
+"  return false\n"
+"end\n"
+"\n"
+"local orig_Push = UIZ_PushMenu\n"
+"UIZ_PushMenu = function(m, ...)\n"
+"  if _G._mac32_gfx_menu and type(_G._mac32_gfx_menu.populate) == 'function' then\n"
+"    hook_gfx_menu(_G._mac32_gfx_menu)\n"
+"  end\n"
+"  local isGfx = is_gfx_menu(m)\n"
+"  local prev = state._syncing\n"
+"  if isGfx then\n"
+"    if _G._mac32_gfx_menu then hook_gfx_menu(_G._mac32_gfx_menu) end\n"
+"    state._syncing = true\n"
+"  end\n"
+"  local r1, r2 = orig_Push(m, ...)\n"
+"  if isGfx and _G._mac32_gfx_menu then\n"
+"    sync_all_custom_widgets(_G._mac32_gfx_menu)\n"
+"  end\n"
+"  if isGfx then state._syncing = prev end\n"
+"  return r1, r2\n"
+"end\n"
+"\n"
+"if type(UIZ_ActivateMenu) == 'function' then\n"
+"  local orig_Act = UIZ_ActivateMenu\n"
+"  UIZ_ActivateMenu = function(m, ...)\n"
+"    if _G._mac32_gfx_menu and type(_G._mac32_gfx_menu.populate) == 'function' then\n"
+"      hook_gfx_menu(_G._mac32_gfx_menu)\n"
+"    end\n"
+"    local isGfx = is_gfx_menu(m)\n"
+"    local prev = state._syncing\n"
+"    if isGfx then state._syncing = true end\n"
+"    local r1, r2 = orig_Act(m, ...)\n"
+"    if isGfx and _G._mac32_gfx_menu then\n"
+"      sync_all_custom_widgets(_G._mac32_gfx_menu)\n"
+"    end\n"
+"    if isGfx then state._syncing = prev end\n"
+"    return r1, r2\n"
+"  end\n"
+"end\n"
+"\n"
+"if type(SettingsCheck) == 'function' and not _G._mac32_sc_wrapped then\n"
+"  _G._mac32_sc_wrapped = true\n"
+"  local orig_sc = SettingsCheck\n"
+"  SettingsCheck = function(...)\n"
+"    local prev = state._syncing\n"
+"    state._syncing = true\n"
+"    local r1, r2 = orig_sc(...)\n"
+"    if _G._mac32_gfx_menu then sync_all_custom_widgets(_G._mac32_gfx_menu) end\n"
+"    state._syncing = prev\n"
+"    return r1, r2\n"
+"  end\n"
+"end\n"
+"\n"
+"if type(ApplySettingsChanges) == 'function' and not _G._mac32_apply_wrapped then\n"
+"  _G._mac32_apply_wrapped = true\n"
+"  local orig_apply = ApplySettingsChanges\n"
+"  ApplySettingsChanges = function(...)\n"
+"    commit_custom()\n"
+"    return orig_apply(...)\n"
+"  end\n"
+"end\n"
+"Mac32_Log('UIZ ui_menu_graphics hooks installed')\n";
+
 static int is_lua_hook_alive(g32 L)
 {
 	int top = (int)gcall(fn_lua_gettop, 1, L);
@@ -865,6 +1337,9 @@ static int is_lua_hook_alive(g32 L)
 
 static void on_frame(void)
 {
+	if (fn_toggle_windowed && m32_consume_fs_toggle()) {
+		gcall(fn_toggle_windowed, 1, 1);
+	}
 	sync_engine_flags();
 	if (g_need_ae_reinit) {
 		g_need_ae_reinit = 0;
@@ -885,6 +1360,10 @@ static void on_frame(void)
 			reg_lua_fn(L, "Mac32_Log", &h_log);
 			static const char *kSkipIntroLua =
 				"pcall(function()\n"
+				"  if not _G._mac32_tel_off and type(SessionLogUploadSetEnabled) == 'function' then\n"
+				"    _G._mac32_tel_off = true\n"
+				"    pcall(SessionLogUploadSetEnabled, false)\n"
+				"  end\n"
 				"  if _G._mac32_intro_skipped then return end\n"
 				"  if type(AllowIntroCutscenes) == 'function' then AllowIntroCutscenes = function() return false end end\n"
 				"  if not _G._mac32_start_disabled and type(Menu_DisableStartPane) == 'function' then\n"
@@ -918,6 +1397,15 @@ static void on_frame(void)
 				"    Mac32_Log('skipped start screen -> Main Menu')\n"
 				"  elseif type(pane_Main) == 'table' and pane_Main.mbActive then\n"
 				"    _G._mac32_intro_skipped = true\n"
+				"  elseif type(PressStart) == 'function' and type(ThreadStart) == 'function' and not _G._mac32_press_started then\n"
+				"    _G._mac32_ps_wait = (_G._mac32_ps_wait or 0) + 1\n"
+				"    if _G._mac32_ps_wait >= 3 then\n"
+				"      _G._mac32_press_started = true\n"
+				"      pcall(ThreadStart, PressStart)\n"
+				"      Mac32_Log('skipped start screen (PressStart) -> Main Menu')\n"
+				"    end\n"
+				"  elseif type(Menu_Main) == 'function' then\n"
+				"    _G._mac32_intro_skipped = true\n"
 				"  end\n"
 				"end)";
 			run_lua(L, kSkipIntroLua);
@@ -929,23 +1417,36 @@ static void on_frame(void)
 	}
 
 	// Re-check if lua_State was recreated (e.g. engine reset after Apply in Graphics Settings)
-	// or periodically verify the Lua hooks weren't overwritten by a scene/menu reload.
+	// or infrequently verify the Lua hooks weren't overwritten by a scene/menu reload (no per-second GC churn!).
 	if (L == g_hooked_L) {
-		if ((++g_hook_tick % 30) != 0) return;
+		if ((++g_hook_tick % 180) != 0) return;
 		if (is_lua_hook_alive(L)) {
 			static const char *kRehookCheck =
-				"if type(pane_Graphics) == 'table' and pane_Graphics.Open ~= _G._mac32_our_open then _G._mac32_gfx_hooked = nil end";
+				"if type(pane_Graphics) == 'table' and pane_Graphics.Open ~= _G._mac32_our_open then _G._mac32_gfx_hooked = nil end\n"
+				"if type(UIZ_ListMenu) == 'function' and _G._mac32_our_uiz_lm and UIZ_ListMenu ~= _G._mac32_our_uiz_lm then _G._mac32_gfx_hooked = nil end";
 			run_lua(L, kRehookCheck);
 			if (is_lua_hook_alive(L)) return;
 		}
 	}
 
-	// Wait until pane_Graphics has been loaded by _boot.lua
+	// Wait until either pane_Graphics (TWD S1) or UIZ_ListMenu + Menu_Settings (Wolf Among Us / TWD S2+) is loaded
 	int top = (int)gcall(fn_lua_gettop, 1, L);
 	lua_get_global_var(L, "pane_Graphics");
-	int is_ready = (int)gcall(fn_lua_toboolean, 2, L, (uint32_t)-1);
+	int has_pane = (int)gcall(fn_lua_toboolean, 2, L, (uint32_t)-1);
 	gcall(fn_lua_settop, 2, L, (uint32_t)top);
-	if (!is_ready) return;
+
+	int has_uiz = 0;
+	if (!has_pane) {
+		lua_get_global_var(L, "Menu_Settings");
+		int has_ms = (int)gcall(fn_lua_toboolean, 2, L, (uint32_t)-1);
+		gcall(fn_lua_settop, 2, L, (uint32_t)top);
+		if (has_ms) {
+			lua_get_global_var(L, "UIZ_ListMenu");
+			has_uiz = (int)gcall(fn_lua_toboolean, 2, L, (uint32_t)-1);
+			gcall(fn_lua_settop, 2, L, (uint32_t)top);
+		}
+	}
+	if (!has_pane && !has_uiz) return;
 
 	reg_lua_fn(L, "Mac32_GetUpscale", &h_get_upscale);
 	reg_lua_fn(L, "Mac32_SetUpscale", &h_set_upscale);
@@ -966,7 +1467,7 @@ static void on_frame(void)
 	reg_lua_fn(L, "Mac32_SaveConfig", &h_save_conf);
 	reg_lua_fn(L, "Mac32_Log", &h_log);
 
-	if (run_lua(L, kInstallMenuLua)) g_hooked_L = L;
+	if (run_lua(L, has_pane ? kInstallMenuLua : kInstallUizMenuLua)) g_hooked_L = L;
 }
 
 // Find exact symbol first, else fall back to substring match (survives C++ parameter tweaks across Telltale builds)
@@ -1057,7 +1558,11 @@ static int apply(struct image *img)
 	g32 sm_ctor        = find_sym(img, "__ZN26T3RenderShadowLightManagerC2EP5Scene", "T3RenderShadowLightManagerC2", NULL);
 	if (!sm_ctor) sm_ctor = macho_local_sym_sub(img, "T3RenderShadowLightManagerC1", NULL);
 	g32 rfx            = find_sym(img, "__ZN10GameRender21RenderFX_AfterEffectsEv", "10GameRender", "RenderFX_AfterEffects");
-	int sigs = (fn_get_state != 0) + (fn_get_backbuf_res != 0) + (sm_ctor != 0) + (rfx != 0);
+	g32 set_aa_sig     = find_sym(img, "__ZN12RenderDevice16SetFXAntialiasedEb", "12RenderDevice", "SetFXAntialiased");
+	g32 dev_res_sig    = find_sym(img, "__ZN12RenderDevice19GetDeviceResolutionERiS0_", "12RenderDevice", "GetDeviceResolution");
+	fn_get_viewport    = find_sym(img, "__ZN21RenderObject_Viewport11GetViewportER16T3RenderViewport", "RenderObject_Viewport", "GetViewport");
+	int sigs = (fn_get_state != 0) + (fn_get_backbuf_res != 0) + (sm_ctor != 0) + (rfx != 0) +
+		   (set_aa_sig != 0) + (dev_res_sig != 0) + (fn_get_viewport != 0);
 	if (sigs < 2) return 0; // Not a Telltale Tool executable
 
 	// 2. Enable Telltale runtime mode (hotkeys, Metal/Retina, GL cache, fullscreen bridge)
@@ -1074,11 +1579,20 @@ static int apply(struct image *img)
 
 	keep_preferences();
 
-	// 3. Hook RenderFX_AfterEffects -> RenderDevice::ClearLetterBoxes (3D world vs UI split)
+	// 3. Hook 3D world vs UI split:
+	//    - Telltale Tool 2012 (TWD S1): RenderFX_AfterEffects -> RenderDevice::ClearLetterBoxes
+	//    - Telltale Tool 2013+ (Wolf Among Us, TWD S2, etc.): GameRender::RenderFrame -> T3AfterEffectManager::EndFrame
 	fn_clear_letterboxes = find_sym(img, "__ZN12RenderDevice16ClearLetterBoxesEi", "12RenderDevice", "ClearLetterBoxes");
 	int n_split = patch_calls_in_fn(img, rfx, fn_clear_letterboxes, &h_post_3d_world);
+	if (n_split == 0) {
+		g32 rframe = find_sym(img, "__ZN10GameRender11RenderFrameEv", "10GameRender", "RenderFrame");
+		fn_ae_end_frame = find_sym(img, "__ZN20T3AfterEffectManager8EndFrameEv", "T3AfterEffectManager", "8EndFrame");
+		n_split = patch_calls_in_fn(img, rframe, fn_ae_end_frame, &h_post_3d_world_ae);
+	}
 
 	// 4. Hook 3D offscreen buffer & viewport resolution queries for true 3D-only Render Scale
+	if (!fn_get_backbuf_res)
+		fn_get_backbuf_res = find_sym(img, "__ZN12RenderDevice17GetGameResolutionERiS0_", "12RenderDevice", "GetGameResolution");
 	fn_get_viewport     = find_sym(img, "__ZN21RenderObject_Viewport11GetViewportER16T3RenderViewport", "RenderObject_Viewport", "GetViewport");
 	fn_ae_release_all   = find_sym(img, "__ZN26T3AfterEffectBufferManager10ReleaseAllEv", "T3AfterEffectBufferManager", "ReleaseAll");
 	fn_ae_prepare_sizes = find_sym(img, "__ZN26T3AfterEffectBufferManager18PrepareBuffersSizeEv", "T3AfterEffectBufferManager", "PrepareBuffersSize");
@@ -1122,7 +1636,12 @@ static int apply(struct image *img)
 		}
 	}
 
-	// 6. Bind embedded Lua (5.1 or 5.2) for Graphics Settings menu injection & intro skip
+	// 6. Enable Cmd+F fullscreen toggle on SDL2 Telltale builds (The Wolf Among Us, etc.)
+	fn_toggle_windowed = find_sym(img, "__ZN12RenderDevice14ToggleWindowedEb", "12RenderDevice", "ToggleWindowed");
+	if (fn_toggle_windowed && macho_local_sym(img, "_SDL_SetWindowFullscreen"))
+		m32_enable_cmd_f_toggle(1);
+
+	// 7. Bind embedded Lua (5.1 or 5.2) for Graphics Settings menu injection & intro skip
 	fn_lua_gettop       = macho_local_sym(img, "_lua_gettop");
 	fn_lua_settop       = macho_local_sym(img, "_lua_settop");
 	fn_lua_pushcclosure = macho_local_sym(img, "_lua_pushcclosure");

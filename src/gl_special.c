@@ -310,7 +310,7 @@ static void t_glGetStringi(uint32_t *args, struct hres *r) { RET(keep_string(glG
 // ---- mapped buffers ---------------------------------------------------------
 // One shadow per buffer object name, kept between maps and freed when the
 // buffer is deleted. (Mapping state is per context in GL; the game uses one.)
-struct mapping { GLuint buf; void *host; g32 shadow; uint32_t cap, size, off, buf_size; int explicit_flush, flushed, write, has_buf_size, flushable; uint8_t *ibo_copy; uint32_t ibo_bytes; };
+struct mapping { GLuint buf; void *host; g32 shadow; uint32_t cap, size, off, buf_size; int explicit_flush, flushed, write, has_buf_size, flushable; uint8_t *ibo_copy; uint32_t ibo_bytes; uint8_t *vbo_copy; uint32_t vbo_bytes; };
 static struct mapping *maps;
 static uint32_t nmaps, capmaps;
 static GLuint s_bound_buf[4];
@@ -385,6 +385,7 @@ static void forget_buffers(GLsizei n, const GLuint *names)
 		if (!m) continue;
 		gfree(m->shadow);
 		free(m->ibo_copy);
+		free(m->vbo_copy);
 		*m = maps[--nmaps];
 	}
 }
@@ -439,6 +440,13 @@ static void t_glFlushMappedBufferRangeAPPLE(uint32_t *args, struct hres *r)
 	struct mapping *m = mapping_for(A(0), 0);
 	if (!m) return;
 	memcpy((char *)m->host + A(1), (char *)G2H(m->shadow) + A(1), A(2));
+	if (m->write && m32_telltale_mode) {
+		uint64_t off = (uint64_t)m->off + (uint64_t)A(1);
+		if (A(0) == GL_ELEMENT_ARRAY_BUFFER && m->ibo_copy && off + (uint64_t)A(2) <= m->ibo_bytes)
+			memcpy(m->ibo_copy + off, (char *)G2H(m->shadow) + A(1), A(2));
+		if (A(0) == GL_ARRAY_BUFFER && m->vbo_copy && off + (uint64_t)A(2) <= m->vbo_bytes)
+			memcpy(m->vbo_copy + off, (char *)G2H(m->shadow) + A(1), A(2));
+	}
 	m->flushed = 1;
 	glFlushMappedBufferRangeAPPLE(A(0), (GLintptr)A(1), (GLsizeiptr)A(2));
 }
@@ -468,12 +476,18 @@ static void t_glFlushMappedBufferRange(uint32_t *args, struct hres *r)
 static void t_glUnmapBuffer(uint32_t *args, struct hres *r)
 {
 	struct mapping *m = mapping_for(A(0), 0);
-	if (m && m->write && !(m->explicit_flush && m->flushed))
+	int whole = (m && m->write && !(m->explicit_flush && m->flushed));
+	if (whole)
 		memcpy(m->host, G2H(m->shadow), m->size);
 	if (m && m->write && m32_telltale_mode) {
-		if (A(0) == GL_ELEMENT_ARRAY_BUFFER && m->ibo_copy &&
-		    (uint64_t)m->off + (uint64_t)m->size <= m->ibo_bytes)
-			memcpy(m->ibo_copy + m->off, G2H(m->shadow), m->size);
+		if (whole) {
+			if (A(0) == GL_ELEMENT_ARRAY_BUFFER && m->ibo_copy &&
+			    (uint64_t)m->off + (uint64_t)m->size <= m->ibo_bytes)
+				memcpy(m->ibo_copy + m->off, G2H(m->shadow), m->size);
+			if (A(0) == GL_ARRAY_BUFFER && m->vbo_copy &&
+			    (uint64_t)m->off + (uint64_t)m->size <= m->vbo_bytes)
+				memcpy(m->vbo_copy + m->off, G2H(m->shadow), m->size);
+		}
 		batch_invalidate_buf(m->buf);
 	}
 	if (m) m->host = NULL;
@@ -686,9 +700,18 @@ struct vao_qid {
 	uint32_t dirty_frame;
 	uint8_t inited, dirty, failed;
 };
+struct vao_attr_rec {
+	uint8_t  enabled, size, norm, has_ptr;
+	GLenum   type;
+	GLsizei  stride;
+	GLuint   buf;
+	uint32_t ptr;
+};
 static uint32_t s_batch_frame = 1;
 static GLuint s_vao_ibo[BATCH_VAO_MAX];
 static struct vao_qid s_vq[BATCH_VAO_MAX];
+static struct vao_attr_rec s_vao_attr[BATCH_VAO_MAX][16];
+static uint8_t s_vao_attr_known[BATCH_VAO_MAX];
 
 // Pending scalar uniforms + active batch accumulation buffer
 static float     s_pV37[16];
@@ -826,6 +849,8 @@ static void batch_free_vao(GLuint vao)
 	free(v->ents);
 	memset(v, 0, sizeof *v);
 	s_vao_ibo[vao] = 0;
+	memset(s_vao_attr[vao], 0, sizeof s_vao_attr[vao]);
+	s_vao_attr_known[vao] = 0;
 }
 
 static void batch_invalidate_buf(GLuint buf)
@@ -881,22 +906,35 @@ static void batch_rebuild_vao(GLuint orig_vao, struct vao_qid *v)
 		uint32_t bytes, eff_stride, dst_off;
 		uint8_t *src_data;
 		uint32_t src_len;
+		int src_owned;
 	} attrs[15];
 	int nattr = 0;
 	uint32_t exp_stride = 0;
 
+	int use_cached = (orig_vao > 0 && orig_vao < BATCH_VAO_MAX && s_vao_attr_known[orig_vao]);
 	for (GLuint a = 0; a < 15; a++) {
-		GLint en = 0;
-		glGetVertexAttribiv(a, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &en);
-		if (!en) continue;
-		GLint sz = 0, ty = 0, nm = 0, st = 0, vb = 0;
+		GLint en = 0, sz = 0, ty = 0, nm = 0, st = 0, vb = 0;
 		void *pt = NULL;
-		glGetVertexAttribiv(a, GL_VERTEX_ATTRIB_ARRAY_SIZE, &sz);
-		glGetVertexAttribiv(a, GL_VERTEX_ATTRIB_ARRAY_TYPE, &ty);
-		glGetVertexAttribiv(a, GL_VERTEX_ATTRIB_ARRAY_NORMALIZED, &nm);
-		glGetVertexAttribiv(a, GL_VERTEX_ATTRIB_ARRAY_STRIDE, &st);
-		glGetVertexAttribiv(a, GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING, &vb);
-		glGetVertexAttribPointerv(a, GL_VERTEX_ATTRIB_ARRAY_POINTER, &pt);
+		if (use_cached) {
+			const struct vao_attr_rec *ar = &s_vao_attr[orig_vao][a];
+			if (!ar->enabled) continue;
+			if (ar->has_ptr && ar->buf) {
+				en = 1; sz = ar->size; ty = (GLint)ar->type; nm = ar->norm;
+				st = ar->stride; vb = (GLint)ar->buf; pt = (void *)(uintptr_t)ar->ptr;
+			} else {
+				use_cached = 0; // fall back to GL query for incomplete cached state
+			}
+		}
+		if (!use_cached) {
+			glGetVertexAttribiv(a, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &en);
+			if (!en) continue;
+			glGetVertexAttribiv(a, GL_VERTEX_ATTRIB_ARRAY_SIZE, &sz);
+			glGetVertexAttribiv(a, GL_VERTEX_ATTRIB_ARRAY_TYPE, &ty);
+			glGetVertexAttribiv(a, GL_VERTEX_ATTRIB_ARRAY_NORMALIZED, &nm);
+			glGetVertexAttribiv(a, GL_VERTEX_ATTRIB_ARRAY_STRIDE, &st);
+			glGetVertexAttribiv(a, GL_VERTEX_ATTRIB_ARRAY_BUFFER_BINDING, &vb);
+			glGetVertexAttribPointerv(a, GL_VERTEX_ATTRIB_ARRAY_POINTER, &pt);
+		}
 		uint32_t eb = gl_type_bytes((GLenum)ty);
 		if (!vb || !eb || sz < 1 || sz > 4) { v->failed = 1; return; }
 		uint32_t ab = (uint32_t)sz * eb;
@@ -912,6 +950,7 @@ static void batch_rebuild_vao(GLuint orig_vao, struct vao_qid *v)
 		attrs[nattr].dst_off = exp_stride;
 		attrs[nattr].src_data = NULL;
 		attrs[nattr].src_len = 0;
+		attrs[nattr].src_owned = 0;
 		exp_stride = (exp_stride + ab + 3u) & ~3u;
 		nattr++;
 	}
@@ -926,7 +965,8 @@ static void batch_rebuild_vao(GLuint orig_vao, struct vao_qid *v)
 		prev_ab = (GLuint)ab;
 	}
 
-	// Read each unique source VBO once and record them for dynamic-VBO invalidation
+	// Read each unique source VBO once (prefer CPU shadow copy to avoid synchronous
+	// glGetBufferSubData MT-GL queue drains during camera rotation!)
 	int ok = 1;
 	v->nsrc_vbos = 0;
 	for (int i = 0; i < nattr && ok; i++) {
@@ -935,16 +975,25 @@ static void batch_rebuild_vao(GLuint orig_vao, struct vao_qid *v)
 		if (dup >= 0) {
 			attrs[i].src_data = attrs[dup].src_data;
 			attrs[i].src_len = attrs[dup].src_len;
+			attrs[i].src_owned = 0;
 		} else {
 			if (v->nsrc_vbos < 8) v->src_vbos[v->nsrc_vbos++] = attrs[i].buf;
-			glBindBuffer(GL_ARRAY_BUFFER, attrs[i].buf);
-			GLint bsz = 0;
-			glGetBufferParameteriv(GL_ARRAY_BUFFER, GL_BUFFER_SIZE, &bsz);
-			if (bsz <= 0 || bsz > 16 * 1024 * 1024) { ok = 0; break; }
-			attrs[i].src_data = malloc((size_t)bsz);
-			if (!attrs[i].src_data) { ok = 0; break; }
-			attrs[i].src_len = (uint32_t)bsz;
-			glGetBufferSubData(GL_ARRAY_BUFFER, 0, (GLsizeiptr)bsz, attrs[i].src_data);
+			struct mapping *vm = find_buf(attrs[i].buf);
+			if (vm && vm->vbo_copy && vm->vbo_bytes > 0) {
+				attrs[i].src_data = vm->vbo_copy;
+				attrs[i].src_len = vm->vbo_bytes;
+				attrs[i].src_owned = 0;
+			} else {
+				glBindBuffer(GL_ARRAY_BUFFER, attrs[i].buf);
+				GLint bsz = 0;
+				glGetBufferParameteriv(GL_ARRAY_BUFFER, GL_BUFFER_SIZE, &bsz);
+				if (bsz <= 0 || bsz > 16 * 1024 * 1024) { ok = 0; break; }
+				attrs[i].src_data = malloc((size_t)bsz);
+				if (!attrs[i].src_data) { ok = 0; break; }
+				attrs[i].src_len = (uint32_t)bsz;
+				attrs[i].src_owned = 1;
+				glGetBufferSubData(GL_ARRAY_BUFFER, 0, (GLsizeiptr)bsz, attrs[i].src_data);
+			}
 		}
 	}
 
@@ -997,12 +1046,12 @@ static void batch_rebuild_vao(GLuint orig_vao, struct vao_qid *v)
 	glBindBuffer(GL_ARRAY_BUFFER, prev_ab);
 	free(exp_buf);
 	for (int i = 0; i < nattr; i++) {
-		int dup = 0;
-		for (int j = 0; j < i; j++) if (attrs[j].buf == attrs[i].buf) { dup = 1; break; }
-		if (!dup) free(attrs[i].src_data);
+		if (attrs[i].src_owned) free(attrs[i].src_data);
 	}
 	if (!ok) v->failed = 1;
 }
+
+static uint32_t s_last_vao_rebuild_frame = 0;
 
 static struct vao_qid *batch_ensure_vao(GLuint vao)
 {
@@ -1020,13 +1069,17 @@ static struct vao_qid *batch_ensure_vao(GLuint vao)
 		struct mapping *m = ibo ? find_buf(ibo) : NULL;
 		if (!m || !m->ibo_copy || m->ibo_bytes < 24) { v->failed = 1; return NULL; }
 		GLint en15 = 0;
-		glGetVertexAttribiv(BATCH_ATTRIB_LOC, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &en15);
+		if (s_vao_attr_known[vao]) en15 = s_vao_attr[vao][BATCH_ATTRIB_LOC].enabled;
+		else glGetVertexAttribiv(BATCH_ATTRIB_LOC, GL_VERTEX_ATTRIB_ARRAY_ENABLED, &en15);
 		if (en15 != 0) { v->failed = 1; return NULL; }
 		v->ibo = ibo;
 		v->inited = 1;
 	}
-	if (v->dirty && v->dirty_frame != s_batch_frame) {
+	// Debounce rebuilds (wait 2 quiet frames + max 1 VAO rebuild per frame) so camera
+	// pans revealing new frustum draws never bunch rebuild work into one frame.
+	if (v->dirty && s_batch_frame >= v->dirty_frame + 2u && s_last_vao_rebuild_frame != s_batch_frame) {
 		if (m32_gl_batch_pending) m32_gl_flush_batch();
+		s_last_vao_rebuild_frame = s_batch_frame;
 		batch_rebuild_vao(vao, v);
 	}
 	return v->failed ? NULL : v;
@@ -1090,9 +1143,28 @@ void m32_gl_flush_batch(void)
 	}
 }
 
+static int s_def_vp_w = 0, s_def_vp_h = 0;
+static int s_last_def_vp_w = 0, s_last_def_vp_h = 0;
+int m32_gl_ui_draws = 0;
+
+void m32_gl_default_fb_vp(int *w, int *h)
+{
+	if (s_def_vp_w > 0 && s_def_vp_h > 0) {
+		*w = s_def_vp_w; *h = s_def_vp_h;
+	} else {
+		*w = s_last_def_vp_w; *h = s_last_def_vp_h;
+	}
+}
+
 void m32_gl_end_frame(void)
 {
 	s_batch_frame++;
+	if (s_def_vp_w > 0 && s_def_vp_h > 0) {
+		s_last_def_vp_w = s_def_vp_w;
+		s_last_def_vp_h = s_def_vp_h;
+	}
+	s_def_vp_w = 0;
+	s_def_vp_h = 0;
 }
 
 static void f_glAttachShader(uint32_t *a, struct hres *r)
@@ -1136,6 +1208,7 @@ static void f_glLinkProgram(uint32_t *a, struct hres *r)
 static void f_glDrawRangeElements(uint32_t *a, struct hres *r)
 {
 	(void)r;
+	if (m32_metal_in_ui_pass()) m32_gl_ui_draws++;
 	struct batch_prog *p = s_bprog;
 	if (!s_in_dlist && p && p->ready && a[0] == GL_TRIANGLES && a[3] >= 6 && a[3] <= BATCH_MAX_CNT && (a[3] % 3u) == 0 &&
 	    a[4] == GL_UNSIGNED_SHORT && s_pV37_valid && (!p->has_V52 || s_pV52_valid) &&
@@ -1181,8 +1254,8 @@ static void f_glDrawRangeElements(uint32_t *a, struct hres *r)
 	if (m32_gl_batch_pending) m32_gl_flush_batch();
 	glDrawRangeElements(a[0], a[1], a[2], (GLsizei)a[3], a[4], (const GLvoid *)(uintptr_t)a[5]);
 }
-static void f_glDrawElements(uint32_t *a, struct hres *r) { (void)r; glDrawElements(a[0], (GLsizei)a[1], a[2], (const GLvoid *)(uintptr_t)a[3]); }
-static void f_glDrawArrays(uint32_t *a, struct hres *r) { (void)r; glDrawArrays(a[0], (GLint)a[1], (GLsizei)a[2]); }
+static void f_glDrawElements(uint32_t *a, struct hres *r) { (void)r; if (m32_metal_in_ui_pass()) m32_gl_ui_draws++; glDrawElements(a[0], (GLsizei)a[1], a[2], (const GLvoid *)(uintptr_t)a[3]); }
+static void f_glDrawArrays(uint32_t *a, struct hres *r) { (void)r; if (m32_metal_in_ui_pass()) m32_gl_ui_draws++; glDrawArrays(a[0], (GLint)a[1], (GLsizei)a[2]); }
 static void f_glBindTexture(uint32_t *a, struct hres *r)
 {
 	(void)r;
@@ -1245,6 +1318,16 @@ static void f_glBufferData(uint32_t *a, struct hres *r)
 						else memset(m->ibo_copy, 0, a[1]);
 					}
 				}
+			} else if (a[0] == GL_ARRAY_BUFFER) {
+				free(m->vbo_copy); m->vbo_copy = NULL; m->vbo_bytes = 0;
+				if (a[1] > 0 && a[1] <= 2 * 1024 * 1024) {
+					m->vbo_copy = malloc(a[1]);
+					if (m->vbo_copy) {
+						m->vbo_bytes = a[1];
+						if (a[2]) memcpy(m->vbo_copy, G2H(a[2]), a[1]);
+						else memset(m->vbo_copy, 0, a[1]);
+					}
+				}
 			}
 		}
 	}
@@ -1258,6 +1341,8 @@ static void f_glBufferSubData(uint32_t *a, struct hres *r)
 		if (m) {
 			if (a[0] == GL_ELEMENT_ARRAY_BUFFER && m->ibo_copy && (uint64_t)a[1] + (uint64_t)a[2] <= m->ibo_bytes)
 				memcpy(m->ibo_copy + a[1], G2H(a[3]), a[2]);
+			if (a[0] == GL_ARRAY_BUFFER && m->vbo_copy && (uint64_t)a[1] + (uint64_t)a[2] <= m->vbo_bytes)
+				memcpy(m->vbo_copy + a[1], G2H(a[3]), a[2]);
 			batch_invalidate_buf(m->buf);
 		}
 	}
@@ -1364,13 +1449,50 @@ static void f_glUniformMatrix4fv(uint32_t *a, struct hres *r)
 	if (m32_gl_batch_pending) m32_gl_flush_batch();
 	glUniformMatrix4fv((GLint)a[0], (GLsizei)a[1], (GLboolean)a[2], (const GLfloat *)(uintptr_t)a[3]);
 }
-static void f_glVertexAttribPointer(uint32_t *a, struct hres *r) { (void)r; glVertexAttribPointer(a[0], (GLint)a[1], a[2], (GLboolean)a[3], (GLsizei)a[4], (const GLvoid *)(uintptr_t)a[5]); }
-static void f_glEnableVertexAttribArray(uint32_t *a, struct hres *r) { (void)r; glEnableVertexAttribArray(a[0]); }
-static void f_glDisableVertexAttribArray(uint32_t *a, struct hres *r) { (void)r; glDisableVertexAttribArray(a[0]); }
+static void f_glVertexAttribPointer(uint32_t *a, struct hres *r)
+{
+	(void)r;
+	if (m32_telltale_mode && s_cur_vao > 0 && s_cur_vao < BATCH_VAO_MAX && a[0] < 16) {
+		struct vao_attr_rec *ar = &s_vao_attr[s_cur_vao][a[0]];
+		ar->size    = (uint8_t)a[1];
+		ar->type    = a[2];
+		ar->norm    = (uint8_t)(a[3] != 0);
+		ar->stride  = (GLsizei)a[4];
+		ar->ptr     = a[5];
+		ar->buf     = s_bound_buf_valid[0] ? s_bound_buf[0] : 0;
+		ar->has_ptr = s_bound_buf_valid[0] ? 1 : 0;
+		s_vao_attr_known[s_cur_vao] = 1;
+	}
+	glVertexAttribPointer(a[0], (GLint)a[1], a[2], (GLboolean)a[3], (GLsizei)a[4], (const GLvoid *)(uintptr_t)a[5]);
+}
+static void f_glEnableVertexAttribArray(uint32_t *a, struct hres *r)
+{
+	(void)r;
+	if (m32_telltale_mode && s_cur_vao > 0 && s_cur_vao < BATCH_VAO_MAX && a[0] < 16) {
+		s_vao_attr[s_cur_vao][a[0]].enabled = 1;
+		s_vao_attr_known[s_cur_vao] = 1;
+	}
+	glEnableVertexAttribArray(a[0]);
+}
+static void f_glDisableVertexAttribArray(uint32_t *a, struct hres *r)
+{
+	(void)r;
+	if (m32_telltale_mode && s_cur_vao > 0 && s_cur_vao < BATCH_VAO_MAX && a[0] < 16) {
+		s_vao_attr[s_cur_vao][a[0]].enabled = 0;
+		s_vao_attr_known[s_cur_vao] = 1;
+	}
+	glDisableVertexAttribArray(a[0]);
+}
 static void f_glViewport(uint32_t *a, struct hres *r)
 {
 	(void)r;
 	GLint x = (GLint)a[0], y = (GLint)a[1], w = (GLint)a[2], h = (GLint)a[3];
+	if (m32_telltale_mode && m32_gl_bound_fbo == 0 && w >= 320 && h >= 200) {
+		int rx = (x > 0 ? (int)x : 0) + (int)w;
+		int ry = (y > 0 ? (int)y : 0) + (int)h;
+		if (rx > s_def_vp_w) s_def_vp_w = rx;
+		if (ry > s_def_vp_h) s_def_vp_h = ry;
+	}
 	if (gl_cache_on()) {
 		if (s_cur_vp_valid && s_cur_vp[0] == x && s_cur_vp[1] == y && s_cur_vp[2] == w && s_cur_vp[3] == h) return;
 		s_cur_vp[0] = x; s_cur_vp[1] = y; s_cur_vp[2] = w; s_cur_vp[3] = h; s_cur_vp_valid = 1;
@@ -1578,7 +1700,7 @@ static struct hfn gl_fast[] = {
 	R("_glCallLists", f_glCallLists),
 	R("_glAttachShader", f_glAttachShader), R("_glAttachObjectARB", f_glAttachShader),
 	R("_glLinkProgram", f_glLinkProgram), R("_glLinkProgramARB", f_glLinkProgram),
-	R("_glBindFramebufferEXT", f_glBindFramebufferEXT),
+	R("_glBindFramebufferEXT", f_glBindFramebufferEXT), R("_glBindFramebuffer", f_glBindFramebufferEXT),
 	R("_glFramebufferTexture2DEXT", f_glFramebufferTexture2DEXT),
 	R("_glFramebufferRenderbufferEXT", f_glFramebufferRenderbufferEXT),
 	R("_glAlphaFunc", f_glAlphaFunc),

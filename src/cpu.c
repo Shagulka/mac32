@@ -188,12 +188,29 @@ static void crash(int sig, siginfo_t *si, void *ucv)
 	print_recent_calls();
 	// walk the guest ebp chain
 	g32 ebp = (g32)uc->uc_mcontext->__ss.__rbp;
+	int frames = 0;
 	for (int i = 0; i < 16 && ebp > 0x1000 && ebp < LOW_END; i++) {
 		g32 ret, next;
 		if (!safe_read32(ebp + 4, &ret) || !safe_read32(ebp, &next)) break;
 		const char *n = macho_addr_name(ret, &off);
 		fprintf(stderr, "  #%d %08x %s+%#x\n", i, ret, n ? n : "?", off);
 		ebp = next;
+		frames++;
+	}
+	if (!frames) {
+		g32 sp = (g32)uc->uc_mcontext->__ss.__rsp;
+		fprintf(stderr, "  guest stack return scan from esp=%#x:\n", sp);
+		int shown = 0;
+		for (int i = 0; i < 1024 && shown < 24 && sp > 0x1000 && sp < LOW_END; i++, sp += 4) {
+			g32 w = 0;
+			if (!safe_read32(sp, &w)) break;
+			if (w < 0x1000 || w >= LOW_END) continue;
+			const char *n = macho_addr_name(w, &off);
+			if (n && off < 0x4000) {
+				fprintf(stderr, "    [esp+%#04x] %08x %s+%#x\n", i * 4, w, n, off);
+				shown++;
+			}
+		}
 	}
 	_exit(128 + sig);
 }
